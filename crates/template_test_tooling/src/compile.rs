@@ -2,7 +2,7 @@
 //   SPDX-License-Identifier: BSD-3-Clause
 
 use std::{
-    collections::hash_map::DefaultHasher,
+    collections::{BTreeMap, hash_map::DefaultHasher},
     env,
     ffi::{OsStr, OsString},
     fs,
@@ -108,19 +108,23 @@ fn wasm_name(pkg_dir: &Path) -> io::Result<String> {
     let manifest = Manifest::from_path(pkg_dir.join("Cargo.toml"))
         .map_err(|e| io::Error::other(format!("Failed to read Cargo.toml: {}", e)))?;
     let name = if let Some(Product { name: Some(name), .. }) = manifest.lib {
-        // lib name
-        name
+        // lib name (Cargo always replaces `-` with `_` in emitted `.wasm` filenames)
+        name.replace('-', "_")
     } else if let Some(pkg) = manifest.package {
         // package name
         pkg.name.replace('-', "_")
     } else {
         // file name
-        pkg_dir
+        let canonical = fs::canonicalize(pkg_dir).map_err(|e| path_error("resolve template package", pkg_dir, e))?;
+        canonical
             .file_name()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_owned()
+            .and_then(OsStr::to_str)
+            .ok_or_else(|| {
+                io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("Cannot determine crate name from path: {}", pkg_dir.display()),
+                )
+            })?
             .replace('-', "_")
     };
     Ok(name)
@@ -177,16 +181,21 @@ fn path_error(action: &str, path: &Path, err: io::Error) -> io::Error {
 /// `release/<name>.wasm` output path. Giving each combination its own target directory prevents a
 /// concurrent compile from replacing another's artifact while it is being read.
 fn target_dir_key(features: &[&str], envs: &[(OsString, OsString)]) -> String {
+    let mut features = features.to_vec();
+    features.sort_unstable();
+    features.dedup();
+
+    // `Command::envs` applies entries in iteration order, so later entries with the same key
+    // override earlier ones. Collecting into a `BTreeMap` normalizes both key order and shadowed
+    // values so distinct effective environments never share a target directory.
+    let envs: BTreeMap<&OsStr, &OsStr> = envs.iter().map(|(k, v)| (k.as_os_str(), v.as_os_str())).collect();
+
     if features.is_empty() && envs.is_empty() {
         return "default".to_string();
     }
 
     let mut hasher = DefaultHasher::new();
-    let mut features = features.to_vec();
-    features.sort_unstable();
     features.hash(&mut hasher);
-    let mut envs = envs.iter().collect::<Vec<_>>();
-    envs.sort_unstable();
     envs.hash(&mut hasher);
     format!("{:016x}", hasher.finish())
 }
@@ -292,5 +301,85 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn wasm_name_normalizes_hyphens_and_handles_parent_dotdot_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        let implicit_lib = package(tmp.path(), "implicit-lib");
+        fs::write(
+            implicit_lib.join("Cargo.toml"),
+            r#"
+[package]
+name = "my-hyphenated-template"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(wasm_name(&implicit_lib).unwrap(), "my_hyphenated_template");
+
+        let explicit_lib = package(tmp.path(), "explicit-lib");
+        fs::write(
+            explicit_lib.join("Cargo.toml"),
+            r#"
+[package]
+name = "other"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "custom-lib-name"
+crate-type = ["cdylib", "lib"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(wasm_name(&explicit_lib).unwrap(), "custom_lib_name");
+
+        let fallback_dir = package(tmp.path(), "fallback-dir-name");
+        fs::write(
+            fallback_dir.join("Cargo.toml"),
+            r#"
+[lib]
+crate-type = ["cdylib"]
+"#,
+        )
+        .unwrap();
+        let nested = fallback_dir.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        assert_eq!(wasm_name(&nested.join("..")).unwrap(), "fallback_dir_name");
+    }
+
+    #[test]
+    fn target_dir_key_respects_last_write_wins_envs_and_deduplicates_features() {
+        let env_one_then_two = [
+            (OsString::from("CFG"), OsString::from("one")),
+            (OsString::from("CFG"), OsString::from("two")),
+        ];
+        let env_two_then_one = [
+            (OsString::from("CFG"), OsString::from("two")),
+            (OsString::from("CFG"), OsString::from("one")),
+        ];
+        let env_two_only = [(OsString::from("CFG"), OsString::from("two"))];
+
+        assert_ne!(
+            target_dir_key(&[], &env_one_then_two),
+            target_dir_key(&[], &env_two_then_one),
+            "overridden env values in opposite order produce different effective environments"
+        );
+        assert_eq!(
+            target_dir_key(&[], &env_one_then_two),
+            target_dir_key(&[], &env_two_only),
+            "shadowed earlier env entries must not change the target dir key"
+        );
+        assert_eq!(
+            target_dir_key(&["feat_a", "feat_b", "feat_a"], &[]),
+            target_dir_key(&["feat_b", "feat_a"], &[]),
+            "duplicate feature flags must normalize to the same target dir key"
+        );
     }
 }

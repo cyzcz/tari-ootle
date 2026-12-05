@@ -1142,22 +1142,63 @@ impl TemplateTest {
         variables: I,
         proofs: Vec<NonFungibleAddress>,
     ) -> anyhow::Result<ExecuteResult> {
-        let template_imports = self
+        let templates: HashMap<String, TemplateAddress> = self
             .name_to_template
             .iter()
-            // Account is implicitly imported.
+            // Account is implicitly imported by the manifest parser.
             .filter(|(name, _)| *name != "Account")
-            .map(|(name, addr)| format!("use template_{} as {};", addr, name))
+            .map(|(name, addr)| (name.clone(), *addr))
+            .collect();
+
+        let overridden_aliases = top_level_use_aliases(manifest);
+        let mut auto_imports: Vec<(&str, &TemplateAddress)> = templates
+            .iter()
+            .filter(|(name, _)| is_valid_manifest_ident(name) && !overridden_aliases.contains(name.as_str()))
+            .map(|(name, addr)| (name.as_str(), addr))
+            .collect();
+        auto_imports.sort_unstable_by_key(|(name, _)| *name);
+
+        let template_imports = auto_imports
+            .into_iter()
+            .map(|(name, addr)| format!("use template_{addr} as {name};"))
             .collect::<Vec<_>>()
             .join("\n");
-        let manifest = format!("{} fn main() {{ {} }}", template_imports, manifest);
+
+        let full_manifest = if manifest_has_top_level_fn(manifest) {
+            format!("{template_imports}\n{manifest}")
+        } else {
+            format!("{template_imports} fn main() {{ {manifest} }}")
+        };
+
         let instructions = parse_manifest(
-            &manifest,
+            &full_manifest,
             variables.into_iter().map(|(a, b)| (a.to_string(), b)).collect(),
-            Default::default(),
+            templates,
             Default::default(),
         )?;
-        self.execute_and_commit(instructions.instructions, proofs)
+
+        let mut builder = self.transaction();
+        for (idx, blob) in instructions.blobs.iter().cloned().enumerate() {
+            builder = builder.add_blob(format!("__manifest_blob_{idx}"), blob);
+        }
+        let transaction = builder
+            .with_fee_instructions(instructions.fee_instructions)
+            .with_instructions(instructions.instructions)
+            .build_and_seal(&self.secret_key);
+
+        let result = self.try_execute(transaction, proofs)?;
+        let diff = result.finalize.result.any_accept().ok_or_else(|| {
+            anyhow!(
+                "Transaction was rejected: {}",
+                result.finalize.result.fee_reject().unwrap()
+            )
+        })?;
+        self.commit_diff(diff);
+        if let Some(reason) = result.finalize.any_reject() {
+            return Err(anyhow!("Transaction failed: {}", reason));
+        }
+
+        Ok(result)
     }
 
     /// Asserts that every substate in the state store has a `CborLen` equal to the bytes it encodes to. The storage
@@ -1253,5 +1294,310 @@ impl SnapshotExecutor {
         let mut wrapped_transaction = WrappedTransaction::new(transaction);
         wrapped_transaction.extend_inputs(self.extra_inputs.iter().cloned());
         processor.execute(wrapped_transaction)
+    }
+}
+
+fn is_valid_manifest_ident(name: &str) -> bool {
+    if name.is_empty() || name == "_" {
+        return false;
+    }
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return false;
+    }
+    !matches!(
+        name,
+        "as" | "async" |
+            "await" |
+            "break" |
+            "const" |
+            "continue" |
+            "crate" |
+            "dyn" |
+            "else" |
+            "enum" |
+            "extern" |
+            "false" |
+            "fn" |
+            "for" |
+            "if" |
+            "impl" |
+            "in" |
+            "let" |
+            "loop" |
+            "match" |
+            "mod" |
+            "move" |
+            "mut" |
+            "pub" |
+            "ref" |
+            "return" |
+            "self" |
+            "Self" |
+            "static" |
+            "struct" |
+            "super" |
+            "trait" |
+            "true" |
+            "type" |
+            "unsafe" |
+            "use" |
+            "where" |
+            "while" |
+            "abstract" |
+            "become" |
+            "box" |
+            "do" |
+            "final" |
+            "gen" |
+            "macro" |
+            "override" |
+            "priv" |
+            "try" |
+            "typeof" |
+            "unsized" |
+            "virtual" |
+            "yield"
+    )
+}
+
+/// Scans `src` into `(depth, word_or_punct)` tokens outside comments and string/char literals.
+fn scan_top_level_tokens(src: &str) -> Vec<&str> {
+    let bytes = src.as_bytes();
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            },
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                let mut block_depth = 1usize;
+                while i + 1 < bytes.len() && block_depth > 0 {
+                    if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                        block_depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        block_depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            },
+            b'r' | b'b' if skip_raw_or_byte_string(bytes, i).is_some() => {
+                i = skip_raw_or_byte_string(bytes, i).unwrap();
+            },
+            b'"' => {
+                i = skip_quoted_string(bytes, i + 1);
+            },
+            b'\'' => {
+                i = skip_char_or_lifetime(bytes, i);
+            },
+            b'{' | b'(' | b'[' => {
+                depth += 1;
+                i += 1;
+            },
+            b'}' | b')' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            },
+            b';' => {
+                if depth == 0 {
+                    out.push(";");
+                }
+                i += 1;
+            },
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let is_raw_ident = i >= 2 && bytes[i - 1] == b'#' && bytes[i - 2] == b'r';
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                if depth == 0 && !is_raw_ident {
+                    out.push(&src[start..i]);
+                }
+            },
+            _ => {
+                i += 1;
+            },
+        }
+    }
+    out
+}
+
+fn skip_quoted_string(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+        } else if bytes[i] == b'"' {
+            return i + 1;
+        } else {
+            i += 1;
+        }
+    }
+    bytes.len()
+}
+
+fn skip_raw_or_byte_string(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    if bytes.get(i) == Some(&b'b') {
+        i += 1;
+        if bytes.get(i) == Some(&b'"') {
+            return Some(skip_quoted_string(bytes, i + 1));
+        }
+    }
+    if bytes.get(i) != Some(&b'r') {
+        return None;
+    }
+    i += 1;
+    let mut hashes = 0usize;
+    while bytes.get(i) == Some(&b'#') {
+        hashes += 1;
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'"') {
+        return None;
+    }
+    i += 1;
+    while i < bytes.len() {
+        if bytes[i] == b'"' &&
+            bytes
+                .get(i + 1..i + 1 + hashes)
+                .is_some_and(|s| s.iter().all(|&b| b == b'#'))
+        {
+            return Some(i + 1 + hashes);
+        }
+        i += 1;
+    }
+    Some(bytes.len())
+}
+
+fn skip_char_or_lifetime(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    if bytes.get(i) == Some(&b'\\') {
+        i += 2;
+        while i < bytes.len() && bytes[i] != b'\'' {
+            i += 1;
+        }
+        return (i + 1).min(bytes.len());
+    }
+    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+        return i + 2;
+    }
+    i
+}
+
+fn manifest_has_top_level_fn(manifest: &str) -> bool {
+    scan_top_level_tokens(manifest).contains(&"fn")
+}
+
+fn top_level_use_aliases(manifest: &str) -> HashSet<&str> {
+    let tokens = scan_top_level_tokens(manifest);
+    let mut aliases = HashSet::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if tokens[i] == "use" {
+            let start = i + 1;
+            let mut end = start;
+            while end < tokens.len() && tokens[end] != ";" {
+                end += 1;
+            }
+            if end > start {
+                aliases.insert(tokens[end - 1]);
+            }
+            i = end + 1;
+        } else {
+            i += 1;
+        }
+    }
+    aliases
+}
+
+#[cfg(test)]
+mod tests {
+    use tari_template_builtin::NFT_FAUCET_TEMPLATE_ADDRESS;
+    use tari_template_lib::types::constants::NFT_FAUCET_RESOURCE_ADDRESS;
+
+    use super::*;
+
+    #[test]
+    fn execute_and_commit_manifest_supports_fee_main_imports_and_non_ident_aliases() {
+        let mut test = TemplateTest::new_builtin_only();
+        let owner_pk = test.to_public_key_bytes();
+        let owner_proof = test.owner_proof();
+
+        test.execute_expect_success(
+            test.transaction()
+                .create_account(owner_pk)
+                .put_last_instruction_output_on_workspace("account")
+                .call_method(xtr_faucet_component(), "take", args![Workspace("account")])
+                .build_and_seal(&test.secret_key.clone()),
+            vec![owner_proof.clone()],
+        );
+        let account = derive_account_address_from_public_key(&owner_pk);
+
+        // Register a non-identifier template alias (as `compile_new_template("my-hyphen-name", ...)` permits).
+        test.name_to_template
+            .insert("my-hyphen-name".to_string(), NFT_FAUCET_TEMPLATE_ADDRESS);
+        test.enable_fees();
+
+        let result = test
+            .execute_and_commit_manifest(
+                r#"
+                use TwoResourceLiquidityPool;
+
+                fn fee_main() {
+                    let account = var!["account"];
+                    account.pay_fee(5000u64);
+                }
+
+                fn main() {
+                    let account = var!["account"];
+                    let nft_faucet = var!["nft_faucet"];
+                    let nft = nft_faucet.mint(amount!(1), cbor!({"tag": "manifest"}));
+                    account.deposit(nft);
+                }
+                "#,
+                [
+                    ("account", account.into()),
+                    ("nft_faucet", test_nft_faucet_component().into()),
+                ],
+                vec![owner_proof],
+            )
+            .expect("full manifest with fee_main and bare template use must succeed");
+
+        assert!(result.finalize.fee_receipt.total_fees_paid() > 0);
+        let vaults = test.read_only_state_store().get_vaults_for_account(account).unwrap();
+        assert_eq!(vaults.get(&NFT_FAUCET_RESOURCE_ADDRESS).unwrap().balance(), 1);
+
+        // Snippet manifests without `fn main()` continue to work and Strings containing "fn main()" do not confuse the
+        // top-level scanner.
+        test.disable_fees();
+        test.execute_and_commit_manifest(
+            r#"
+            let account = var!["account"];
+            let nft_faucet = var!["nft_faucet"];
+            let nft = nft_faucet.mint(amount!(1), cbor!({"note": "fn main() inside string"}));
+            account.deposit(nft);
+            "#,
+            [
+                ("account", account.into()),
+                ("nft_faucet", test_nft_faucet_component().into()),
+            ],
+            vec![test.owner_proof()],
+        )
+        .expect("snippet manifest must succeed");
+
+        let vaults = test.read_only_state_store().get_vaults_for_account(account).unwrap();
+        assert_eq!(vaults.get(&NFT_FAUCET_RESOURCE_ADDRESS).unwrap().balance(), 2);
     }
 }

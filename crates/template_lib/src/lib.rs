@@ -49,7 +49,7 @@
 //! #[template]
 //! mod my_template {
 //!    // Bring prelude and anything else into scope.
-//!    use super::*;
+//!    use tari_template_lib::prelude::*;
 //!
 //!    /// Defines the component state that is stored on-chain. This can be a struct or an enum.
 //!    /// The struct/enum name can be selected arbitrarily, and is exposed in the TemplateDefinition for the template.

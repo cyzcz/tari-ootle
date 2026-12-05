@@ -61,7 +61,6 @@ use crate::{
 pub struct FungibleResourceBuilder {
     owner_rule: OwnerRule,
     access_rules: ResourceAccessRules,
-    token_symbol: Option<String>,
     metadata: Metadata,
     authorize_hook: Option<AuthHook>,
     address_allocation: Option<ResourceAddressAllocation>,
@@ -75,7 +74,6 @@ impl FungibleResourceBuilder {
         Self {
             owner_rule: OwnerRule::default(),
             access_rules: ResourceAccessRules::new(),
-            token_symbol: None,
             metadata: Metadata::new(),
             authorize_hook: None,
             address_allocation: None,
@@ -313,9 +311,8 @@ impl FungibleResourceBuilder {
     ///     .with_token_symbol("MY_TOKEN")
     ///     .build();
     /// ```
-    pub fn with_token_symbol<S: Into<String>>(mut self, symbol: S) -> Self {
-        self.token_symbol = Some(symbol.into());
-        self
+    pub fn with_token_symbol<S: Into<String>>(self, symbol: S) -> Self {
+        self.add_metadata(TOKEN_SYMBOL, symbol.into())
     }
 
     /// Adds a new metadata entry to the resource
@@ -534,10 +531,7 @@ impl FungibleResourceBuilder {
         bucket.expect("[initial_supply] Bucket not returned from system")
     }
 
-    fn build_internal(mut self, mint_arg: Option<MintArg>) -> (ResourceAddress, Option<Bucket>) {
-        if let Some(symbol) = self.token_symbol {
-            self.metadata.insert(TOKEN_SYMBOL, &symbol);
-        }
+    fn build_internal(self, mint_arg: Option<MintArg>) -> (ResourceAddress, Option<Bucket>) {
         ResourceManager::create(
             ResourceType::Fungible,
             self.owner_rule,
@@ -550,5 +544,39 @@ impl FungibleResourceBuilder {
             self.divisibility,
             self.is_total_supply_tracking_enabled,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resource::builder::ResourceBuilder;
+
+    #[test]
+    fn token_symbol_follows_builder_call_order_with_metadata_overrides() {
+        let builder = ResourceBuilder::public_fungible().with_token_symbol("FIRST");
+        assert_eq!(
+            builder.metadata.get_as::<String>(TOKEN_SYMBOL).unwrap().as_deref(),
+            Some("FIRST")
+        );
+
+        let overridden = ResourceBuilder::public_fungible()
+            .with_token_symbol("FIRST")
+            .add_metadata(TOKEN_SYMBOL, "SECOND");
+        assert_eq!(
+            overridden.metadata.get_as::<String>(TOKEN_SYMBOL).unwrap().as_deref(),
+            Some("SECOND")
+        );
+
+        let mut replacement = Metadata::new();
+        replacement.insert("name", "Replacement");
+        let replaced = ResourceBuilder::public_fungible()
+            .with_token_symbol("FIRST")
+            .with_metadata(replacement);
+        assert_eq!(replaced.metadata.get(TOKEN_SYMBOL), None);
+        assert_eq!(
+            replaced.metadata.get_as::<String>("name").unwrap().as_deref(),
+            Some("Replacement")
+        );
     }
 }

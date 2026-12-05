@@ -29,7 +29,6 @@ pub struct ConfidentialResourceBuilder {
     metadata: Metadata,
     access_rules: ResourceAccessRules,
     view_key: Option<RistrettoPublicKeyBytes>,
-    token_symbol: Option<String>,
     owner_rule: OwnerRule,
     authorize_hook: Option<AuthHook>,
     address_allocation: Option<ResourceAddressAllocation>,
@@ -44,7 +43,6 @@ impl ConfidentialResourceBuilder {
             metadata: Metadata::new(),
             access_rules: ResourceAccessRules::new(),
             view_key: None,
-            token_symbol: None,
             owner_rule: OwnerRule::default(),
             authorize_hook: None,
             address_allocation: None,
@@ -179,9 +177,8 @@ impl ConfidentialResourceBuilder {
     }
 
     /// Sets up the specified `symbol` as the token symbol in the metadata of the resource
-    pub fn with_token_symbol<S: Into<String>>(mut self, symbol: S) -> Self {
-        self.token_symbol = Some(symbol.into());
-        self
+    pub fn with_token_symbol<S: Into<String>>(self, symbol: S) -> Self {
+        self.add_metadata(TOKEN_SYMBOL, symbol.into())
     }
 
     /// Adds a new metadata entry to the resource
@@ -333,10 +330,7 @@ impl ConfidentialResourceBuilder {
         bucket.expect("[initial_supply] Bucket not returned from system")
     }
 
-    fn build_internal(mut self, mint_arg: Option<MintArg>) -> (ResourceAddress, Option<Bucket>) {
-        if let Some(symbol) = self.token_symbol {
-            self.metadata.insert(TOKEN_SYMBOL, &symbol);
-        }
+    fn build_internal(self, mint_arg: Option<MintArg>) -> (ResourceAddress, Option<Bucket>) {
         ResourceManager::create(
             ResourceType::Confidential,
             self.owner_rule,
@@ -365,5 +359,27 @@ mod tests {
         let action = ResourceAuthAction::UpdateMetadata;
         assert_eq!(builder.access_rules.get_access_rule(&action), &AccessRule::AllowAll);
         assert!(matches!(builder.access_rules.get_updater(&action), UpdateRule::Owner));
+    }
+
+    #[test]
+    fn token_symbol_follows_builder_call_order_with_metadata_overrides() {
+        let builder = ResourceBuilder::confidential().with_token_symbol("CONF1");
+        assert_eq!(
+            builder.metadata.get_as::<String>(TOKEN_SYMBOL).unwrap().as_deref(),
+            Some("CONF1")
+        );
+
+        let overridden = ResourceBuilder::confidential()
+            .with_token_symbol("CONF1")
+            .add_metadata(TOKEN_SYMBOL, "CONF2");
+        assert_eq!(
+            overridden.metadata.get_as::<String>(TOKEN_SYMBOL).unwrap().as_deref(),
+            Some("CONF2")
+        );
+
+        let replaced = ResourceBuilder::confidential()
+            .with_token_symbol("CONF1")
+            .with_metadata(Metadata::new());
+        assert_eq!(replaced.metadata.get(TOKEN_SYMBOL), None);
     }
 }

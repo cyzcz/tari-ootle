@@ -76,14 +76,18 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn compile_template<P: AsRef<Path>>(package_dir: P) -> io::Result<()> {
+    let package_dir = package_dir.as_ref();
     let args = ["build", "--target", "wasm32-unknown-unknown", "--release"];
 
     // The template compiles to wasm32, whose linker is rust-lld. Cargo hands this build script
     // the host rustflags in CARGO_ENCODED_RUSTFLAGS, and that variable applies to every target,
     // so anything host-specific in it (a `-fuse-ld`, a `-C target-cpu`) would reach the wasm link
-    // and be rejected.
+    // and be rejected. Pin `CARGO_TARGET_DIR` to the template's own `target` directory so an
+    // inherited workspace/CI `CARGO_TARGET_DIR` does not redirect the output away from
+    // `get_compiled_wasm_path` or contend on the outer target lock.
     let output = Command::new("cargo")
-        .current_dir(package_dir.as_ref())
+        .current_dir(package_dir)
+        .env("CARGO_TARGET_DIR", package_dir.join("target"))
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("RUSTFLAGS")
         .args(args)
@@ -96,7 +100,7 @@ fn compile_template<P: AsRef<Path>>(package_dir: P) -> io::Result<()> {
         eprintln!("{}", String::from_utf8_lossy(&output.stderr));
         return Err(io::Error::other(format!(
             "Failed to compile package: {:?}",
-            package_dir.as_ref(),
+            package_dir,
         )));
     }
 

@@ -27,7 +27,6 @@ pub struct NonFungibleResourceBuilder {
     owner_rule: OwnerRule,
     metadata: Metadata,
     access_rules: ResourceAccessRules,
-    token_symbol: Option<String>,
     authorize_hook: Option<AuthHook>,
     address_allocation: Option<ResourceAddressAllocation>,
     is_total_supply_tracking_enabled: bool,
@@ -40,7 +39,6 @@ impl NonFungibleResourceBuilder {
             owner_rule: OwnerRule::default(),
             metadata: Metadata::new(),
             access_rules: ResourceAccessRules::new(),
-            token_symbol: None,
             authorize_hook: None,
             address_allocation: None,
             is_total_supply_tracking_enabled: true,
@@ -149,9 +147,8 @@ impl NonFungibleResourceBuilder {
     }
 
     /// Sets up the specified `symbol` as the token symbol in the metadata of the resource
-    pub fn with_token_symbol<S: Into<String>>(mut self, symbol: S) -> Self {
-        self.token_symbol = Some(symbol.into());
-        self
+    pub fn with_token_symbol<S: Into<String>>(self, symbol: S) -> Self {
+        self.add_metadata(TOKEN_SYMBOL, symbol.into())
     }
 
     /// Adds a new metadata entry to the resource
@@ -319,11 +316,7 @@ impl NonFungibleResourceBuilder {
         bucket.expect("[initial_supply] Bucket not returned from engine")
     }
 
-    fn build_internal(mut self, mint_arg: Option<MintArg>) -> (ResourceAddress, Option<Bucket>) {
-        if let Some(symbol) = self.token_symbol {
-            self.metadata.insert(TOKEN_SYMBOL, &symbol);
-        }
-
+    fn build_internal(self, mint_arg: Option<MintArg>) -> (ResourceAddress, Option<Bucket>) {
         ResourceManager::create(
             ResourceType::NonFungible,
             self.owner_rule,
@@ -357,5 +350,27 @@ mod tests {
         let id = NonFungibleId::from_u64(1);
         let tokens = [(id.clone(), (&1u32, &2u32)), (id, (&3u32, &4u32))];
         ResourceBuilder::non_fungible().initial_supply_with_data(tokens);
+    }
+
+    #[test]
+    fn token_symbol_follows_builder_call_order_with_metadata_overrides() {
+        let builder = ResourceBuilder::non_fungible().with_token_symbol("NFT1");
+        assert_eq!(
+            builder.metadata.get_as::<String>(TOKEN_SYMBOL).unwrap().as_deref(),
+            Some("NFT1")
+        );
+
+        let overridden = ResourceBuilder::non_fungible()
+            .with_token_symbol("NFT1")
+            .add_metadata(TOKEN_SYMBOL, "NFT2");
+        assert_eq!(
+            overridden.metadata.get_as::<String>(TOKEN_SYMBOL).unwrap().as_deref(),
+            Some("NFT2")
+        );
+
+        let replaced = ResourceBuilder::non_fungible()
+            .with_token_symbol("NFT1")
+            .with_metadata(Metadata::new());
+        assert_eq!(replaced.metadata.get(TOKEN_SYMBOL), None);
     }
 }

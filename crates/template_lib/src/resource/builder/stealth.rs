@@ -27,7 +27,6 @@ pub struct StealthResourceBuilder {
     metadata: Metadata,
     access_rules: ResourceAccessRules,
     view_key: Option<RistrettoPublicKeyBytes>,
-    token_symbol: Option<String>,
     owner_rule: OwnerRule,
     authorize_hook: Option<AuthHook>,
     address_allocation: Option<ResourceAddressAllocation>,
@@ -42,7 +41,6 @@ impl StealthResourceBuilder {
             metadata: Metadata::new(),
             access_rules: ResourceAccessRules::new(),
             view_key: None,
-            token_symbol: None,
             owner_rule: OwnerRule::default(),
             authorize_hook: None,
             address_allocation: None,
@@ -160,9 +158,8 @@ impl StealthResourceBuilder {
     }
 
     /// Sets up the specified `symbol` as the token symbol in the metadata of the resource
-    pub fn with_token_symbol<S: Into<String>>(mut self, symbol: S) -> Self {
-        self.token_symbol = Some(symbol.into());
-        self
+    pub fn with_token_symbol<S: Into<String>>(self, symbol: S) -> Self {
+        self.add_metadata(TOKEN_SYMBOL, symbol.into())
     }
 
     /// Adds a new metadata entry to the resource
@@ -308,10 +305,7 @@ impl StealthResourceBuilder {
         bucket.expect("[initial_supply] Bucket not returned from engine")
     }
 
-    fn build_internal(mut self, mint_arg: Option<MintArg>) -> (ResourceAddress, Option<Bucket>) {
-        if let Some(symbol) = self.token_symbol {
-            self.metadata.insert(TOKEN_SYMBOL, &symbol);
-        }
+    fn build_internal(self, mint_arg: Option<MintArg>) -> (ResourceAddress, Option<Bucket>) {
         ResourceManager::create(
             ResourceType::Stealth,
             self.owner_rule,
@@ -324,5 +318,33 @@ impl StealthResourceBuilder {
             self.divisibility,
             self.is_total_supply_tracking_enabled,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resource::builder::ResourceBuilder;
+
+    #[test]
+    fn token_symbol_follows_builder_call_order_with_metadata_overrides() {
+        let builder = ResourceBuilder::stealth().with_token_symbol("STL1");
+        assert_eq!(
+            builder.metadata.get_as::<String>(TOKEN_SYMBOL).unwrap().as_deref(),
+            Some("STL1")
+        );
+
+        let overridden = ResourceBuilder::stealth()
+            .with_token_symbol("STL1")
+            .add_metadata(TOKEN_SYMBOL, "STL2");
+        assert_eq!(
+            overridden.metadata.get_as::<String>(TOKEN_SYMBOL).unwrap().as_deref(),
+            Some("STL2")
+        );
+
+        let replaced = ResourceBuilder::stealth()
+            .with_token_symbol("STL1")
+            .with_metadata(Metadata::new());
+        assert_eq!(replaced.metadata.get(TOKEN_SYMBOL), None);
     }
 }
