@@ -2,7 +2,7 @@
 //   SPDX-License-Identifier: BSD-3-Clause
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fmt::Display,
     hash::{DefaultHasher, Hasher},
     num::NonZeroU64,
@@ -16,6 +16,9 @@ use tari_template_lib::types::crypto::RistrettoPublicKeyBytes;
 /// The most vote power the configured validators may hold between them. Leader selection simulates up to
 /// `total_power × committee size` steps per call, so every committee's total power must stay a small integer.
 pub const MAX_TOTAL_VOTE_POWER: u64 = 1 << 16;
+
+/// Highest epoch representable in SQLite `BIGINT` columns in the global database.
+const MAX_REPRESENTABLE_EPOCH: Epoch = Epoch(i64::MAX as u64);
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Config {
@@ -33,7 +36,27 @@ impl Config {
     /// same event stream from the same config, so a config that could be read two ways is rejected outright rather
     /// than resolved by a default.
     pub fn validate(&self) -> anyhow::Result<()> {
+        if let Some(epoch_time) = self.epoch_time {
+            if epoch_time.as_secs() == 0 {
+                bail!("The configured `epoch_time` must be at least 1 second");
+            }
+            if epoch_time.subsec_nanos() != 0 {
+                bail!(
+                    "The configured `epoch_time` ({epoch_time:?}) cannot have sub-second precision because it is \
+                     serialized in whole seconds"
+                );
+            }
+        }
+        if self.initial_epoch > MAX_REPRESENTABLE_EPOCH {
+            bail!(
+                "The configured `initial_epoch` ({}) exceeds the maximum representable epoch \
+                 ({MAX_REPRESENTABLE_EPOCH})",
+                self.initial_epoch
+            );
+        }
+
         let mut seen = HashSet::with_capacity(self.validators.len());
+        let mut seen_shard_keys = HashMap::with_capacity(self.validators.len());
         // Every committee's total power is a sum over a subset of these validators, so bounding the network-wide sum
         // bounds every committee total.
         let mut total_power = 0u64;
@@ -57,6 +80,13 @@ impl Config {
                 );
             }
             validator.validate()?;
+            let shard_key = validator.calculate_shard_key();
+            if let Some(other_pk) = seen_shard_keys.insert(shard_key, validator.public_key) {
+                bail!(
+                    "Validators {} and {other_pk} derive the same shard key ({shard_key})",
+                    validator.public_key
+                );
+            }
         }
         Ok(())
     }
@@ -66,6 +96,7 @@ impl Config {
     /// that epoch. A node that has processed `prior` up to `processed_epoch` can then switch to `self` and reach the
     /// validator set a node replaying `self` from a fresh store reaches. Anything after `processed_epoch` may differ.
     pub fn check_agrees_up_to(&self, prior: &Config, processed_epoch: Epoch) -> anyhow::Result<()> {
+        prior.validate()?;
         self.validate()?;
         if self.epoch_time != prior.epoch_time ||
             self.initial_epoch != prior.initial_epoch ||
@@ -232,6 +263,14 @@ impl Validator {
                 self.registration_epoch
             );
         }
+        if self.activation_epoch() > MAX_REPRESENTABLE_EPOCH {
+            bail!(
+                "Validator {}: activation epoch ({}) exceeds the maximum representable epoch \
+                 ({MAX_REPRESENTABLE_EPOCH})",
+                self.public_key,
+                self.activation_epoch()
+            );
+        }
 
         let mut changes = self.claim_key_changes.iter().collect::<Vec<_>>();
         changes.sort_by_key(|change| change.effective_epoch);
@@ -239,6 +278,14 @@ impl Validator {
         let mut previous_epoch = None;
         let mut previous_key = &self.claim_key;
         for change in changes {
+            if change.effective_epoch > MAX_REPRESENTABLE_EPOCH {
+                bail!(
+                    "Validator {}: claim key change at epoch {} exceeds the maximum representable epoch \
+                     ({MAX_REPRESENTABLE_EPOCH})",
+                    self.public_key,
+                    change.effective_epoch
+                );
+            }
             if change.effective_epoch <= self.activation_epoch() {
                 bail!(
                     "Validator {}: claim key change at epoch {} must be after the validator's activation epoch {}",
@@ -278,15 +325,22 @@ impl Validator {
             previous_key = &change.claim_key;
         }
 
-        if let Some(exit_epoch) = self.exit_epoch &&
-            exit_epoch <= self.activation_epoch()
-        {
-            bail!(
-                "Validator {}: exit epoch {} must be after the validator's activation epoch {}",
-                self.public_key,
-                exit_epoch,
-                self.activation_epoch()
-            );
+        if let Some(exit_epoch) = self.exit_epoch {
+            if exit_epoch > MAX_REPRESENTABLE_EPOCH {
+                bail!(
+                    "Validator {}: exit epoch {} exceeds the maximum representable epoch ({MAX_REPRESENTABLE_EPOCH})",
+                    self.public_key,
+                    exit_epoch
+                );
+            }
+            if exit_epoch <= self.activation_epoch() {
+                bail!(
+                    "Validator {}: exit epoch {} must be after the validator's activation epoch {}",
+                    self.public_key,
+                    exit_epoch,
+                    self.activation_epoch()
+                );
+            }
         }
 
         Ok(())
@@ -785,5 +839,63 @@ mod tests {
                 .to_string()
                 .contains("cannot activate in a subsequent epoch")
         );
+    }
+
+    #[test]
+    fn zero_or_subsecond_epoch_time_is_rejected() {
+        for bad_epoch_time in [
+            Duration::ZERO,
+            Duration::from_millis(500),
+            Duration::new(10, 250_000_000),
+        ] {
+            let config = Config {
+                epoch_time: Some(bad_epoch_time),
+                ..mk_config(vec![])
+            };
+            assert!(
+                config.validate().is_err(),
+                "expected invalid epoch_time {bad_epoch_time:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn epochs_beyond_i64_max_or_unvalidated_prior_are_rejected() {
+        let over_i64 = Epoch((i64::MAX as u64) + 1);
+
+        let bad_initial = Config {
+            initial_epoch: over_i64,
+            ..mk_config(vec![])
+        };
+        assert!(bad_initial.validate().is_err());
+
+        // registration_epoch = u64::MAX - 1 activates at Epoch(u64::MAX), exceeding i64::MAX.
+        for bad_registration in [Epoch(i64::MAX as u64), Epoch(u64::MAX - 1)] {
+            let vn = Validator {
+                registration_epoch: bad_registration,
+                ..mk_validator(vec![])
+            };
+            assert!(
+                mk_config(vec![vn]).validate().is_err(),
+                "expected registration_epoch {bad_registration} to be rejected"
+            );
+        }
+
+        let bad_rotation = mk_validator(vec![ClaimKeyChange {
+            effective_epoch: over_i64,
+            claim_key: mk_key(3),
+        }]);
+        assert!(mk_config(vec![bad_rotation]).validate().is_err());
+
+        let bad_exit = Validator {
+            exit_epoch: Some(over_i64),
+            ..mk_validator(vec![])
+        };
+        assert!(mk_config(vec![bad_exit]).validate().is_err());
+
+        // `check_agrees_up_to` must also reject an invalid `prior` (e.g. duplicate public keys).
+        let invalid_prior = mk_config(vec![mk_validator(vec![]), mk_validator(vec![])]);
+        let valid_updated = mk_config(vec![mk_validator(vec![])]);
+        assert!(valid_updated.check_agrees_up_to(&invalid_prior, Epoch(15)).is_err());
     }
 }

@@ -606,3 +606,217 @@ fn set_committee_shard_selects_latest_active_registration() {
         assert_eq!(vn.fee_claim_public_key, expected_claim_key);
     }
 }
+
+#[test]
+fn reassigning_committee_after_rotation_or_reregistration_replaces_prior_member_row() {
+    let db = create_db();
+    let mut tx = db.create_transaction().unwrap();
+    let mut validator_nodes = db.validator_nodes(&mut tx);
+
+    let pk = new_public_key();
+    let pk_bytes = pk.to_byte_type();
+    let shard_key = derived_substate_address(&pk);
+    let old_claim_key = new_public_key().to_byte_type();
+    let new_claim_key = new_public_key().to_byte_type();
+    let all_shards = ShardGroup::all_shards(NumPreshards::P256);
+
+    validator_nodes
+        .insert_validator_node(
+            pk.clone().into(),
+            pk_bytes,
+            shard_key,
+            Epoch(10),
+            old_claim_key,
+            VotePower::of(3),
+        )
+        .unwrap();
+    validator_nodes
+        .set_committee_shard(shard_key, all_shards, Epoch(20))
+        .unwrap();
+
+    // A claim-key rotation at Epoch(20) inserts a new row for the same validator and reassigns its committee.
+    validator_nodes
+        .insert_validator_node(
+            pk.clone().into(),
+            pk_bytes,
+            shard_key,
+            Epoch(20),
+            new_claim_key,
+            VotePower::of(3),
+        )
+        .unwrap();
+    validator_nodes
+        .set_committee_shard(shard_key, all_shards, Epoch(20))
+        .unwrap();
+
+    assert_eq!(validator_nodes.count_in_shard_group(Epoch(20), all_shards).unwrap(), 1);
+    let size = validator_nodes.size_of_shard_group(Epoch(20), all_shards).unwrap();
+    assert_eq!(size.num_members, 1);
+    assert_eq!(size.total_power, VotePower::of(3));
+
+    let committee = validator_nodes
+        .get_committee_for_shard_group(Epoch(20), all_shards, 100)
+        .unwrap();
+    assert_eq!(committee.len(), 1);
+    assert_eq!(
+        validator_nodes
+            .get_by_public_key(Epoch(20), &pk_bytes)
+            .unwrap()
+            .fee_claim_public_key,
+        new_claim_key
+    );
+    assert_eq!(
+        validator_nodes
+            .get_by_address(Epoch(20), &pk.clone().into())
+            .unwrap()
+            .fee_claim_public_key,
+        new_claim_key
+    );
+
+    // Re-registering with a new shard_key supersedes the prior shard_key for subsequent epochs.
+    let new_shard_key = SubstateAddress::from_array([0xabu8; SubstateAddress::LENGTH]);
+    let third_claim_key = new_public_key().to_byte_type();
+    validator_nodes
+        .insert_validator_node(
+            pk.into(),
+            pk_bytes,
+            new_shard_key,
+            Epoch(25),
+            third_claim_key,
+            VotePower::of(3),
+        )
+        .unwrap();
+    assert!(
+        validator_nodes
+            .set_committee_shard(shard_key, all_shards, Epoch(30))
+            .is_err(),
+        "superseded shard_key must not be assigned when a newer registration is active"
+    );
+    validator_nodes
+        .set_committee_shard(new_shard_key, all_shards, Epoch(30))
+        .unwrap();
+    assert_eq!(
+        validator_nodes
+            .get_by_public_key(Epoch(30), &pk_bytes)
+            .unwrap()
+            .fee_claim_public_key,
+        third_claim_key
+    );
+}
+
+#[test]
+fn upper_bound_queries_handle_epochs_above_i64_max_and_writes_reject_overflow() {
+    let db = create_db();
+    let mut tx = db.create_transaction().unwrap();
+
+    let pk = new_public_key();
+    insert_vn_with_public_key(&mut db.validator_nodes(&mut tx), pk.clone(), Epoch(1));
+    db.block_headers(&mut tx)
+        .insert(BlockHeaderModel {
+            epoch: Epoch(1),
+            height: 42,
+            block_hash: FixedHash::from([0x11u8; 32]),
+            block_output_merkle_root: FixedHash::from([0x22u8; 32]),
+            validator_node_merkle_root: FixedHash::from([0x33u8; 32]),
+        })
+        .unwrap();
+
+    // Upper-bound reads with Epoch::max() (u64::MAX) must not wrap to -1 and miss stored records.
+    let header = db
+        .block_headers(&mut tx)
+        .get_by_hash(Epoch::max(), &Hash32::from_array([0x11u8; 32]))
+        .unwrap();
+    assert_eq!(header.height, 42);
+    assert_eq!(db.validator_nodes(&mut tx).count(Epoch::max()).unwrap(), 1);
+    assert_eq!(
+        db.validator_nodes(&mut tx)
+            .get_all_registered_within_start_epoch(Epoch::max())
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Equality lookups above i64::MAX return empty / None cleanly rather than wrapping negative.
+    let over = Epoch(i64::MAX as u64 + 1);
+    assert!(db.epochs(&mut tx).get_epoch_data(over).unwrap().is_none());
+    assert!(db.epochs(&mut tx).get_validator_set_leaves(over).unwrap().is_empty());
+    assert_eq!(
+        db.validator_nodes(&mut tx)
+            .count_in_shard_group(over, ShardGroup::all_shards(NumPreshards::P256))
+            .unwrap(),
+        0
+    );
+
+    // Writes exceeding SQLite BIGINT range must fail closed with an error instead of writing negative values.
+    assert!(
+        db.validator_nodes(&mut tx)
+            .insert_validator_node(
+                pk.clone().into(),
+                pk.to_byte_type(),
+                derived_substate_address(&pk),
+                over,
+                pk.to_byte_type(),
+                VotePower::of(1),
+            )
+            .is_err()
+    );
+    assert!(db.validator_nodes(&mut tx).deactivate(pk.to_byte_type(), over).is_err());
+    assert!(db.epochs(&mut tx).insert_epoch(over, FixedHash::zero()).is_err());
+    assert!(
+        db.block_headers(&mut tx)
+            .insert(BlockHeaderModel {
+                epoch: over,
+                height: 1,
+                block_hash: FixedHash::from([0x44u8; 32]),
+                block_output_merkle_root: FixedHash::zero(),
+                validator_node_merkle_root: FixedHash::zero(),
+            })
+            .is_err()
+    );
+    assert!(
+        db.block_headers(&mut tx)
+            .insert(BlockHeaderModel {
+                epoch: Epoch(1),
+                height: i64::MAX as u64 + 1,
+                block_hash: FixedHash::from([0x55u8; 32]),
+                block_output_merkle_root: FixedHash::zero(),
+                validator_node_merkle_root: FixedHash::zero(),
+            })
+            .is_err()
+    );
+}
+
+#[test]
+fn malformed_db_committee_bounds_and_negative_epochs_return_error_without_panicking() {
+    use diesel::RunQueryDsl;
+
+    let db = create_db();
+    let mut tx = db.create_transaction().unwrap();
+    let pk = new_public_key();
+    insert_vn_with_public_key(&mut db.validator_nodes(&mut tx), pk, Epoch(1));
+
+    // Corrupt committee row with inverted bounds (shard_start > shard_end) that overlaps query [1, 256].
+    diesel::sql_query(
+        "INSERT INTO committees (validator_node_id, epoch, shard_start, shard_end) VALUES (1, 1, 100, 50)",
+    )
+    .execute(tx.connection())
+    .unwrap();
+
+    let res = db
+        .validator_nodes(&mut tx)
+        .get_committees_overlapping_shard_group(Epoch(1), ShardGroup::all_shards(NumPreshards::P256));
+    assert!(
+        res.is_err(),
+        "corrupt committee bounds must return Err rather than panic"
+    );
+
+    // Corrupt negative epoch row in epochs table must fail conversion rather than wrapping to u64::MAX.
+    diesel::sql_query("INSERT INTO epochs (epoch, epoch_hash) VALUES (-5, zeroblob(32))")
+        .execute(tx.connection())
+        .unwrap();
+    assert!(db.epochs(&mut tx).get_epoch_data(Epoch(0)).is_ok());
+    diesel::sql_query("UPDATE validator_nodes SET start_epoch = -3 WHERE id = 1")
+        .execute(tx.connection())
+        .unwrap();
+    assert!(db.validator_nodes(&mut tx).get_all_within_epoch(Epoch(1)).is_err());
+}

@@ -37,8 +37,10 @@ impl TryFrom<DbEpochData> for EpochData {
     type Error = SqliteStorageError;
 
     fn try_from(e: DbEpochData) -> Result<Self, Self::Error> {
+        let epoch = u64::try_from(e.epoch)
+            .map_err(|_| SqliteStorageError::MalformedDbData(format!("Negative epoch {} in epochs table", e.epoch)))?;
         Ok(Self {
-            epoch: e.epoch as u64,
+            epoch,
             epoch_hash: e.epoch_hash.try_into().map_err(|e| SqliteStorageError::DecodingError {
                 operation: "TryFrom<DbEpochData> for EpochData",
                 item: "Epoch",
@@ -57,5 +59,21 @@ impl TryFrom<DbEpochData> for EpochData {
                 })
                 .transpose()?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_negative_epoch() {
+        let err = EpochData::try_from(DbEpochData {
+            epoch: -5,
+            epoch_hash: vec![0u8; 32],
+            validator_set_hash: None,
+        })
+        .unwrap_err();
+        assert!(matches!(err, SqliteStorageError::MalformedDbData(_)), "{err}");
     }
 }

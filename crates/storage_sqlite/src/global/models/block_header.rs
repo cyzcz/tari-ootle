@@ -41,9 +41,17 @@ impl TryFrom<BlockHeaderModel> for global::BlockHeaderModel {
     type Error = SqliteStorageError;
 
     fn try_from(value: BlockHeaderModel) -> Result<Self, Self::Error> {
+        let epoch = u64::try_from(value.epoch)
+            .map(Epoch)
+            .map_err(|_| SqliteStorageError::ConversionError {
+                reason: format!("Block header epoch negative: {}", value.epoch),
+            })?;
+        let height = u64::try_from(value.height).map_err(|_| SqliteStorageError::ConversionError {
+            reason: format!("Block header height negative: {}", value.height),
+        })?;
         Ok(Self {
-            epoch: Epoch(value.epoch as u64),
-            height: value.height as u64,
+            epoch,
+            height,
             block_hash: value
                 .block_hash
                 .try_into()
@@ -101,5 +109,16 @@ mod tests {
                 "len {len}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_negative_epoch_or_height() {
+        let mut bad_epoch = model(vec![4u8; 32]);
+        bad_epoch.epoch = -1;
+        assert!(global::BlockHeaderModel::try_from(bad_epoch).is_err());
+
+        let mut bad_height = model(vec![4u8; 32]);
+        bad_height.height = -1;
+        assert!(global::BlockHeaderModel::try_from(bad_height).is_err());
     }
 }

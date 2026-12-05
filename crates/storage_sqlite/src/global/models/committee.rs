@@ -22,7 +22,7 @@
 
 use tari_ootle_common_types::ShardGroup;
 
-use crate::global::schema::*;
+use crate::{error::SqliteStorageError, global::schema::*};
 
 #[derive(Queryable, Identifiable)]
 #[diesel(table_name = committees)]
@@ -35,7 +35,17 @@ pub struct DbCommittee {
 }
 
 impl DbCommittee {
-    pub fn as_shard_group(&self) -> ShardGroup {
-        ShardGroup::new(self.shard_start as u32, self.shard_end as u32)
+    pub fn try_as_shard_group(&self) -> Result<ShardGroup, SqliteStorageError> {
+        let start = u32::try_from(self.shard_start).ok();
+        let end = u32::try_from(self.shard_end).ok();
+        start
+            .zip(end)
+            .and_then(|(s, e)| ShardGroup::new_checked(s, e))
+            .ok_or_else(|| {
+                SqliteStorageError::MalformedDbData(format!(
+                    "Invalid shard group {}-{} in committee record id={}",
+                    self.shard_start, self.shard_end, self.id
+                ))
+            })
     }
 }
