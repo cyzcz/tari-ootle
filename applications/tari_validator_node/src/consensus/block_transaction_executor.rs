@@ -38,7 +38,7 @@ use crate::metrics::PrometheusExecutionMetrics;
 const LOG_TARGET: &str = "tari::ootle::consensus::hotstuff::block_transaction_executor";
 
 /// Bounds the compiled templates held for templates published in uncommitted blocks.
-const UNCOMMITTED_TEMPLATE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const UNCOMMITTED_TEMPLATE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct TariBlockTransactionExecutor<TExecutor, TTemplateProvider> {

@@ -108,7 +108,9 @@ impl TemplatePrewarmer {
     /// The caller must have validated the transaction first, and should only prewarm one it is
     /// involved in.
     pub fn prewarm_transaction(&self, transaction: &Transaction) -> PrewarmWait {
-        let instructions = || transaction.instructions().iter().chain(transaction.fee_instructions());
+        // Fee instructions execute before main instructions, so component resolution and queue
+        // admission visit them first.
+        let instructions = || transaction.fee_instructions().iter().chain(transaction.instructions());
 
         // A `CallMethod` names a component rather than a template, so every component the
         // transaction calls into is resolved up front, over one snapshot. Doing it here rather than
@@ -152,7 +154,7 @@ impl TemplatePrewarmer {
         }
 
         let (tx, rx) = oneshot::channel();
-        {
+        let _queue_depth = {
             let mut queued = self.queued();
             match queued.entry(address) {
                 Entry::Occupied(mut waiters) => {
@@ -160,23 +162,21 @@ impl TemplatePrewarmer {
                     return Some(rx);
                 },
                 Entry::Vacant(slot) => {
+                    if self.tx.try_send(address).is_err() {
+                        drop(queued);
+                        debug!(target: LOG_TARGET, "Prewarm queue is full, dropping template {address}");
+                        #[cfg(feature = "metrics")]
+                        self.metrics.on_dropped();
+                        return None;
+                    }
                     slot.insert(vec![tx]);
+                    queued.len()
                 },
             }
-        }
-
-        if self.tx.try_send(address).is_err() {
-            // Dropping the waiters releases everyone blocked on this address, which is what a full
-            // queue degrades to: the compile happens during execution instead.
-            self.queued().remove(&address);
-            debug!(target: LOG_TARGET, "Prewarm queue is full, dropping template {address}");
-            #[cfg(feature = "metrics")]
-            self.metrics.on_dropped();
-            return None;
-        }
+        };
 
         #[cfg(feature = "metrics")]
-        self.metrics.on_enqueued(self.queued().len());
+        self.metrics.on_enqueued(_queue_depth);
         Some(rx)
     }
 
@@ -931,5 +931,69 @@ mod tests {
         let queued = drain(provider.clone(), &[template(3)]);
         assert_eq!(provider.loads(), 1);
         assert!(queued.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn fee_instructions_are_resolved_before_main_instructions_under_the_component_cap() {
+        let fee_component = component(200);
+        let fee_template = template(99);
+        let components = FakeComponents::holding(fee_component, fee_template);
+        let asked = components.asked();
+        let (prewarmer, rx) = undrained_with(FakeProvider::default(), components);
+
+        let distinct_main = u8::try_from(MAX_CALLED_COMPONENTS).unwrap();
+        let tx = transaction(|b| {
+            b.with_fee_instructions([Instruction::CallMethod {
+                call: ComponentReference::Address(fee_component),
+                method: "pay_fee".try_into().unwrap(),
+                args: vec![],
+            }])
+            .with_instructions((0..distinct_main).map(|n| Instruction::CallMethod {
+                call: ComponentReference::Address(component(n)),
+                method: "work".try_into().unwrap(),
+                args: vec![],
+            }))
+        });
+
+        let wait = prewarmer.prewarm_transaction(&tx);
+
+        assert!(
+            !wait.is_empty(),
+            "fee component template must be queued even when main hits the cap"
+        );
+        assert_eq!(asked.lock().unwrap().first().copied(), Some(fee_component));
+        assert_eq!(queued_in(&rx), vec![fee_template]);
+    }
+
+    #[test]
+    fn fee_instructions_are_queued_before_main_instructions_when_the_queue_fills() {
+        let (prewarmer, rx) = undrained(FakeProvider::default());
+        for i in 1..QUEUE_CAPACITY {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            prewarmer.prewarm_template(TemplateAddress::from_array(bytes));
+        }
+        assert_eq!(prewarmer.queued().len(), QUEUE_CAPACITY - 1);
+
+        let fee_template = template(250);
+        let main_template = template(251);
+        let tx = transaction(|b| {
+            b.with_fee_instructions([Instruction::CallFunction {
+                address: fee_template,
+                function: "pay_fee".try_into().unwrap(),
+                args: vec![],
+            }])
+            .with_instructions([Instruction::CallFunction {
+                address: main_template,
+                function: "run".try_into().unwrap(),
+                args: vec![],
+            }])
+        });
+
+        let wait = prewarmer.prewarm_transaction(&tx);
+
+        assert_eq!(wait.receivers.len(), 1);
+        let queued = queued_in(&rx);
+        assert_eq!(queued.last().copied(), Some(fee_template));
     }
 }

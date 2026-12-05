@@ -31,7 +31,11 @@ use tari_engine_types::limits::{ENGINE_LIMITS, WASM_LIMITS};
 use tari_ootle_template_provider::{TemplateConfig, builtin_resident_bytes};
 use tari_state_store_rocksdb::DatabaseOptions;
 
-use crate::{config::ValidatorNodeConfig, p2p::services::mempool::MEM_MAX_TRANSACTIONS_DEDUP};
+use crate::{
+    config::ValidatorNodeConfig,
+    consensus::UNCOMMITTED_TEMPLATE_CACHE_BYTES,
+    p2p::services::mempool::MEM_MAX_TRANSACTIONS_DEDUP,
+};
 
 const LOG_TARGET: &str = "tari::validator_node::memory_budget";
 
@@ -89,6 +93,10 @@ impl MemoryBudget {
             BudgetLine {
                 name: "Compiled template module cache",
                 bytes: templates.max_cache_size_bytes(),
+            },
+            BudgetLine {
+                name: "Uncommitted template module cache",
+                bytes: UNCOMMITTED_TEMPLATE_CACHE_BYTES,
             },
             // Builtins are held for the life of the provider rather than cached, so they sit beside
             // the cache's cap rather than inside it.
@@ -242,6 +250,7 @@ mod tests {
 
         for (name, bytes) in [
             ("template module cache", templates.max_cache_size_bytes()),
+            ("uncommitted template module cache", UNCOMMITTED_TEMPLATE_CACHE_BYTES),
             ("resident builtin templates", builtin_resident_bytes()),
             (
                 "mempool dedup cache",
@@ -264,5 +273,32 @@ mod tests {
         let config = ValidatorNodeConfig::default();
         let budget = MemoryBudget::from_config(&config, &config.state_store_options(), &TemplateConfig::default());
         assert!(budget.required_bytes > budget.capped_bytes);
+    }
+
+    #[test]
+    fn the_uncommitted_template_cache_cap_is_counted_in_the_budget() {
+        let templates = TemplateConfig::default();
+        let config = ValidatorNodeConfig::default();
+        let db_options = config.state_store_options();
+        let budget = MemoryBudget::from_config(&config, &db_options, &templates);
+
+        assert!(
+            budget
+                .lines
+                .iter()
+                .any(|l| l.name == "Uncommitted template module cache" && l.bytes == UNCOMMITTED_TEMPLATE_CACHE_BYTES),
+            "Uncommitted template module cache is missing from MemoryBudget lines"
+        );
+
+        let expected_capped_bytes = config.max_consensus_gossip_queue_bytes as u64 +
+            config.max_transaction_gossip_queue_bytes as u64 +
+            config.max_consensus_messaging_queue_bytes as u64 +
+            db_options.memory_budget_bytes as u64 +
+            templates.max_cache_size_bytes() +
+            UNCOMMITTED_TEMPLATE_CACHE_BYTES +
+            builtin_resident_bytes() +
+            MEM_MAX_TRANSACTIONS_DEDUP as u64 * DEDUP_BYTES_PER_TRANSACTION +
+            WASM_LIMITS.max_memory_pages as u64 * 64 * 1024 * ENGINE_LIMITS.max_call_depth as u64;
+        assert_eq!(budget.capped_bytes, expected_capped_bytes);
     }
 }

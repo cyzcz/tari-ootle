@@ -16,11 +16,30 @@ pub struct DiagnosticsHandle {
     inner: Option<Arc<Inner>>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(super) struct DroppedCounter(Arc<AtomicU64>);
+
+impl DroppedCounter {
+    pub(super) fn increment(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn take(&self) -> u64 {
+        self.0.swap(0, Ordering::Relaxed)
+    }
+
+    pub(super) fn restore(&self, count: u64) {
+        if count > 0 {
+            self.0.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Inner {
     sender: mpsc::Sender<DiagnosticEvent>,
     min_level: DiagnosticLevel,
-    dropped: AtomicU64,
+    dropped: DroppedCounter,
 }
 
 impl DiagnosticsHandle {
@@ -29,7 +48,7 @@ impl DiagnosticsHandle {
             inner: Some(Arc::new(Inner {
                 sender,
                 min_level,
-                dropped: AtomicU64::new(0),
+                dropped: DroppedCounter::default(),
             })),
         }
     }
@@ -51,16 +70,16 @@ impl DiagnosticsHandle {
             return;
         }
         if inner.sender.try_send(event).is_err() {
-            inner.dropped.fetch_add(1, Ordering::Relaxed);
+            inner.dropped.increment();
         }
     }
 
-    /// Takes the number of events dropped since this was last called. The writer reports this as an
-    /// event of its own so that silent loss is itself visible in the log.
-    pub(super) fn take_dropped(&self) -> u64 {
+    /// Returns a clone of the dropped-event counter without retaining a channel sender, so the
+    /// background writer can observe channel closure when all external handles are dropped.
+    pub(super) fn dropped_counter(&self) -> DroppedCounter {
         self.inner
             .as_ref()
-            .map_or(0, |inner| inner.dropped.swap(0, Ordering::Relaxed))
+            .map_or_else(DroppedCounter::default, |inner| inner.dropped.clone())
     }
 }
 
