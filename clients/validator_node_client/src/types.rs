@@ -341,14 +341,36 @@ pub struct GetCommitteeRequest {
     pub substate_address: SubstateAddress,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "ts",
     derive(ts_rs::TS),
     ts(export, export_to = "validator-node-client/", rename = "VnGetCommitteeResponse")
 )]
 pub struct GetCommitteeResponse {
+    #[serde(deserialize_with = "deserialize_arc_committee")]
     pub committee: Arc<Committee<PeerAddress>>,
+}
+
+fn deserialize_arc_committee<'de, D>(deserializer: D) -> Result<Arc<Committee<PeerAddress>>, D::Error>
+where D: serde::Deserializer<'de> {
+    use tari_ootle_common_types::committee::CommitteeMember;
+
+    #[derive(Deserialize)]
+    struct WireCommittee {
+        members: Vec<CommitteeMember<PeerAddress>>,
+    }
+
+    let wire = WireCommittee::deserialize(deserializer)?;
+    let mut sorted = wire.members;
+    sorted.sort_by_key(|m| m.public_key);
+    if let Some(dup) = sorted.windows(2).find(|pair| pair[0].public_key == pair[1].public_key) {
+        return Err(serde::de::Error::custom(format!(
+            "duplicate public key {} in committee response",
+            dup[0].public_key
+        )));
+    }
+    Ok(Arc::new(Committee::new(sorted)))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -50,10 +50,7 @@ impl From<DestinationTag> for Box<[u8]> {
 #[cfg(feature = "serde")]
 mod serde_impl {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
-    use tari_template_lib_types::{
-        hex::{bytes_from_hex, bytes_to_hex},
-        serde_helpers::BytesVisitor,
-    };
+    use tari_template_lib_types::{hex::bytes_to_hex, serde_helpers::dynamic_hex};
 
     use super::DestinationTag;
 
@@ -72,16 +69,8 @@ mod serde_impl {
     impl<'de> Deserialize<'de> for DestinationTag {
         fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
         where D: Deserializer<'de> {
-            if deserializer.is_human_readable() {
-                let s = String::deserialize(deserializer)?;
-                let bytes = bytes_from_hex(&s).map_err(serde::de::Error::custom)?;
-                DestinationTag::new_checked(bytes)
-                    .ok_or_else(|| serde::de::Error::custom("Invalid DestinationTag length"))
-            } else {
-                let bytes = deserializer.deserialize_byte_buf(BytesVisitor::new())?;
-                DestinationTag::new_checked(bytes)
-                    .ok_or_else(|| serde::de::Error::custom("Invalid DestinationTag length"))
-            }
+            let bytes = dynamic_hex::deserialize_max_len(deserializer, Self::MAX_LEN)?;
+            DestinationTag::new_checked(bytes).ok_or_else(|| serde::de::Error::custom("Invalid DestinationTag length"))
         }
     }
 }

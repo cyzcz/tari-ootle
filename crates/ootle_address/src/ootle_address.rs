@@ -5,6 +5,7 @@ use std::{fmt, fmt::Display, io, str::FromStr};
 
 use bech32::{
     Bech32m,
+    Checksum,
     Hrp,
     primitives::decode::{PaddingError, UncheckedHrpstring},
 };
@@ -28,6 +29,13 @@ pub struct OotleAddress {
 }
 
 impl OotleAddress {
+    /// Maximum raw Bech32m payload length: account_key (32) + view_only_key (32) + destination_tag (64).
+    const MAX_BECH32_PAYLOAD_LEN: usize = RistrettoPublicKeyBytes::length() * 2 + DestinationTag::MAX_LEN;
+    /// Maximum canonical Bech32m string length: longest network HRP (`otl_loc_`, 8) + `'1'` (1) +
+    /// `ceil(128 * 8 / 5)` (205) + 6-char checksum = 220 ASCII bytes.
+    pub const MAX_BECH32_STR_LEN: usize = 8 + 1 + (Self::MAX_BECH32_PAYLOAD_LEN * 8).div_ceil(5) + 6;
+    /// Maximum byte length of the binary-encoded address (`MIN_BYTE_LENGTH + DestinationTag::MAX_LEN`).
+    pub const MAX_BYTE_LENGTH: usize = Self::MIN_BYTE_LENGTH + DestinationTag::MAX_LEN;
     /// Minimum byte length of the encoded address: network (1) + view_only_key (32) + account_key (32) +
     /// destination_tag len (1)
     const MIN_BYTE_LENGTH: usize = 1 + 32 + 32 + 1;
@@ -192,16 +200,23 @@ impl OotleAddress {
     pub fn encode_bech32_to_fmt<W: fmt::Write>(&self, f: &mut W) -> Result<(), OotleAddressError> {
         let hrp = hrp_from_network(self.network);
         let len = self.encoded_bech32_payload_len();
-        let mut buf = vec![0u8; len];
-        let writer = &mut buf.as_mut_slice();
-        self.encode_keys_to_writer(writer)?;
-        self.encode_destination_tag_to_writer(writer)?;
-        bech32::encode_lower_to_fmt::<Bech32m, _>(f, hrp, &buf)?;
+        let mut buf = [0u8; Self::MAX_BECH32_PAYLOAD_LEN];
+        let payload = &mut buf[..len];
+        let mut writer = &mut *payload;
+        self.encode_keys_to_writer(&mut writer)?;
+        self.encode_destination_tag_to_writer(&mut writer)?;
+        bech32::encode_lower_to_fmt::<Bech32m, _>(f, hrp, payload)?;
         Ok(())
     }
 
     pub fn decode_bech32(s: &str) -> Result<Self, OotleAddressError> {
         const KL: usize = RistrettoPublicKeyBytes::length();
+        if s.len() > Bech32m::CODE_LENGTH {
+            return Err(OotleAddressError::Bech32LengthExceeded {
+                maximum: Bech32m::CODE_LENGTH,
+                actual: s.len(),
+            });
+        }
         // An address has a single encoding (up to letter case): only the Bech32m checksum is accepted, and the
         // trailing partial group of the 5-bit to 8-bit conversion must be at most 4 bits and all zero (BIP-173).
         let checked = UncheckedHrpstring::new(s)
@@ -210,29 +225,36 @@ impl OotleAddress {
             .map_err(bech32::DecodeError::Checksum)?;
         checked.validate_segwit_padding()?;
         let hrp = checked.hrp();
-        let data: Vec<u8> = checked.byte_iter().collect();
         let network = network_from_hrp(&hrp).ok_or(OotleAddressError::UnrecognisedHrp { hrp })?;
-        if data.len() < KL * 2 {
+
+        let mut data = [0u8; Self::MAX_BECH32_PAYLOAD_LEN];
+        let mut actual_len = 0usize;
+        for byte in checked.byte_iter() {
+            if let Some(slot) = data.get_mut(actual_len) {
+                *slot = byte;
+            }
+            actual_len += 1;
+        }
+        if actual_len < KL * 2 {
             return Err(OotleAddressError::AddressLengthTooShort {
                 minimum: KL * 2,
-                actual: data.len(),
+                actual: actual_len,
             });
         }
-        let account_key =
-            RistrettoPublicKeyBytes::from_bytes(data.get(..KL).expect("decode_bech32: len checked (spend key)"))?;
-        let view_only_key =
-            RistrettoPublicKeyBytes::from_bytes(data.get(KL..KL * 2).expect("decode_bech32: len checked (view key)"))?;
+        if actual_len > Self::MAX_BECH32_PAYLOAD_LEN {
+            return Err(OotleAddressError::AddressLengthTooLong {
+                maximum: Self::MAX_BECH32_PAYLOAD_LEN,
+                actual: actual_len,
+            });
+        }
+
+        let account_key = RistrettoPublicKeyBytes::from_bytes(&data[..KL])?;
+        let view_only_key = RistrettoPublicKeyBytes::from_bytes(&data[KL..KL * 2])?;
 
         let mut address = OotleAddress::new(network, view_only_key, account_key);
-        if data.len() > KL * 2 {
-            let destination_tag = DestinationTag::from_bytes(
-                data.get(KL * 2..)
-                    .expect("decode_bech32: len checked (destination tag)"),
-            )
-            .ok_or(OotleAddressError::AddressLengthTooLong {
-                maximum: KL * 2 + DestinationTag::MAX_LEN,
-                actual: data.len(),
-            })?;
+        if actual_len > KL * 2 {
+            let destination_tag = DestinationTag::from_bytes(&data[KL * 2..actual_len])
+                .expect("decode_bech32: tag length checked in 1..=DestinationTag::MAX_LEN");
             address = address.with_destination_tag(destination_tag);
         }
 
@@ -284,6 +306,8 @@ impl FromStr for OotleAddress {
 pub enum OotleAddressError {
     #[error("Bech32 decode error: {0}")]
     Bech32DecodeError(#[from] bech32::DecodeError),
+    #[error("Bech32 string length {actual} exceeds maximum allowed length {maximum}")]
+    Bech32LengthExceeded { maximum: usize, actual: usize },
     #[error("Non-canonical Bech32m padding: {0}")]
     Bech32PaddingError(#[from] PaddingError),
     #[error("Bech32 encode error: {0}")]
@@ -310,9 +334,14 @@ pub enum OotleAddressError {
 
 #[cfg(feature = "serde")]
 mod serde_impl {
-    use std::borrow::Cow;
-
-    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as DeError};
+    use serde::{
+        Deserialize,
+        Deserializer,
+        Serialize,
+        Serializer,
+        de::{Error as DeError, Visitor},
+    };
+    use tari_template_lib_types::serde_helpers::BytesVisitor;
 
     use super::*;
 
@@ -330,16 +359,35 @@ mod serde_impl {
         }
     }
 
+    struct BoundedBech32Visitor;
+
+    impl Visitor<'_> for BoundedBech32Visitor {
+        type Value = OotleAddress;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+            write!(
+                formatter,
+                "a Bech32m Ootle address of at most {} characters",
+                OotleAddress::MAX_BECH32_STR_LEN
+            )
+        }
+
+        fn visit_str<E: DeError>(self, v: &str) -> Result<Self::Value, E> {
+            if v.len() > OotleAddress::MAX_BECH32_STR_LEN {
+                return Err(E::invalid_length(v.len(), &self));
+            }
+            OotleAddress::decode_bech32(v).map_err(E::custom)
+        }
+    }
+
     impl<'de> Deserialize<'de> for OotleAddress {
         fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
             if deserializer.is_human_readable() {
-                // Deserialize from string
-                let s = String::deserialize(deserializer)?;
-                OotleAddress::decode_bech32(&s).map_err(D::Error::custom)
+                deserializer.deserialize_str(BoundedBech32Visitor)
             } else {
-                // Deserialize from bytes
-                let bytes: Cow<'_, [u8]> = Deserialize::deserialize(deserializer)?;
-                OotleAddress::from_bytes(&bytes).map_err(D::Error::custom)
+                let bytes =
+                    deserializer.deserialize_bytes(BytesVisitor::with_max_len(OotleAddress::MAX_BYTE_LENGTH))?;
+                OotleAddress::from_bytes(bytes.as_ref()).map_err(D::Error::custom)
             }
         }
     }
@@ -674,6 +722,28 @@ mod tests {
                 "{:?}",
                 result
             );
+
+            // Bech32m payload with 65-byte destination tag fails with AddressLengthTooLong
+            let mut raw_payload = vec![0x11u8; 64 + DestinationTag::MAX_LEN + 1];
+            raw_payload[0] = 0x22;
+            let oversized_bech32 =
+                bech32::encode::<Bech32m>(hrp_from_network(Network::LocalNet), &raw_payload).unwrap();
+            let err = OotleAddress::decode_bech32(&oversized_bech32).unwrap_err();
+            assert!(
+                matches!(err, OotleAddressError::AddressLengthTooLong {
+                    maximum: 128,
+                    actual: 129,
+                }),
+                "unexpected error: {err}"
+            );
+
+            // Strings exceeding Bech32m::CODE_LENGTH fail up front via Bech32LengthExceeded
+            let over_code_len = format!("otl_loc_1{}", "q".repeat(Bech32m::CODE_LENGTH));
+            let err = OotleAddress::decode_bech32(&over_code_len).unwrap_err();
+            assert!(
+                matches!(err, OotleAddressError::Bech32LengthExceeded { .. }),
+                "unexpected error: {err}"
+            );
         }
     }
 
@@ -730,6 +800,113 @@ mod tests {
                 assert_eq!(addr.account_public_key(), deserialized.account_public_key());
                 assert_eq!(addr.destination_tag(), Some(&destination_tag));
             }
+        }
+
+        #[test]
+        fn binary_deserialization_bounds_oversized_sequences_before_draining_stream() {
+            use std::cell::Cell;
+
+            use serde::{
+                Deserialize,
+                Deserializer,
+                de::{DeserializeSeed, SeqAccess, Visitor, value::Error as ValueError},
+                forward_to_deserialize_any,
+            };
+
+            struct OversizedByteSeq<'a> {
+                remaining: usize,
+                pulls: &'a Cell<usize>,
+            }
+
+            impl<'de> SeqAccess<'de> for OversizedByteSeq<'_> {
+                type Error = ValueError;
+
+                fn next_element_seed<T>(&mut self, seed: T) -> Result<Option<T::Value>, Self::Error>
+                where T: DeserializeSeed<'de> {
+                    if self.remaining == 0 {
+                        return Ok(None);
+                    }
+                    self.remaining -= 1;
+                    self.pulls.set(self.pulls.get() + 1);
+                    seed.deserialize(serde::de::value::U8Deserializer::new(0u8)).map(Some)
+                }
+
+                fn size_hint(&self) -> Option<usize> {
+                    Some(usize::MAX)
+                }
+            }
+
+            struct BinarySeqDeserializer<'a> {
+                total: usize,
+                pulls: &'a Cell<usize>,
+            }
+
+            impl<'de> Deserializer<'de> for BinarySeqDeserializer<'_> {
+                type Error = ValueError;
+
+                forward_to_deserialize_any! {
+                    bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                    bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                    tuple_struct map struct enum identifier ignored_any
+                }
+
+                fn is_human_readable(&self) -> bool {
+                    false
+                }
+
+                fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+                where V: Visitor<'de> {
+                    visitor.visit_seq(OversizedByteSeq {
+                        remaining: self.total,
+                        pulls: self.pulls,
+                    })
+                }
+            }
+
+            let addr_pulls = Cell::new(0);
+            assert!(
+                OotleAddress::deserialize(BinarySeqDeserializer {
+                    total: 10_000,
+                    pulls: &addr_pulls,
+                })
+                .is_err()
+            );
+            assert!(
+                addr_pulls.get() <= OotleAddress::MIN_BYTE_LENGTH + DestinationTag::MAX_LEN + 1,
+                "OotleAddress binary deserializer pulled {} bytes before rejecting oversized stream",
+                addr_pulls.get()
+            );
+
+            let tag_pulls = Cell::new(0);
+            assert!(
+                DestinationTag::deserialize(BinarySeqDeserializer {
+                    total: 10_000,
+                    pulls: &tag_pulls,
+                })
+                .is_err()
+            );
+            assert!(
+                tag_pulls.get() <= DestinationTag::MAX_LEN + 1,
+                "DestinationTag binary deserializer pulled {} bytes before rejecting oversized stream",
+                tag_pulls.get()
+            );
+        }
+
+        #[test]
+        fn human_readable_deserialization_rejects_oversized_inputs_before_decoding() {
+            let oversized_tag_json = format!("\"{}\"", "zz".repeat(DestinationTag::MAX_LEN + 1));
+            let err = serde_json::from_str::<DestinationTag>(&oversized_tag_json).unwrap_err();
+            assert!(
+                err.to_string().contains("at most 64 bytes"),
+                "expected length bound error before hex decode, got: {err}"
+            );
+
+            let oversized_addr_json = format!("\"otl_loc_1{}\"", "q".repeat(500));
+            let err = serde_json::from_str::<OotleAddress>(&oversized_addr_json).unwrap_err();
+            assert!(
+                err.to_string().contains("invalid length"),
+                "expected bounded length rejection on oversized address string, got: {err}"
+            );
         }
     }
 }

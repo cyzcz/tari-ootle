@@ -86,16 +86,31 @@ impl FromStr for Network {
     type Err = NetworkParseError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
+        const MAX_ERROR_SNIPPET_BYTES: usize = 64;
+
         #[allow(clippy::enum_glob_use)]
         use Network::*;
-        match value.to_lowercase().as_str() {
-            "mainnet" => Ok(MainNet),
-            "nextnet" => Ok(NextNet),
-            "stagenet" => Ok(StageNet),
-            "localnet" => Ok(LocalNet),
-            "igor" => Ok(Igor),
-            "esmeralda" | "esme" => Ok(Esmeralda),
-            invalid => Err(NetworkParseError(format!("Invalid network string: {}", invalid))),
+        if value.eq_ignore_ascii_case("mainnet") {
+            Ok(MainNet)
+        } else if value.eq_ignore_ascii_case("nextnet") {
+            Ok(NextNet)
+        } else if value.eq_ignore_ascii_case("stagenet") {
+            Ok(StageNet)
+        } else if value.eq_ignore_ascii_case("localnet") {
+            Ok(LocalNet)
+        } else if value.eq_ignore_ascii_case("igor") {
+            Ok(Igor)
+        } else if value.eq_ignore_ascii_case("esmeralda") || value.eq_ignore_ascii_case("esme") {
+            Ok(Esmeralda)
+        } else if value.len() <= MAX_ERROR_SNIPPET_BYTES {
+            Err(NetworkParseError(format!("Invalid network string: {}", value)))
+        } else {
+            let end = value.floor_char_boundary(MAX_ERROR_SNIPPET_BYTES);
+            Err(NetworkParseError(format!(
+                "Invalid network string: {}... ({} bytes)",
+                &value[..end],
+                value.len()
+            )))
         }
     }
 }
@@ -130,6 +145,9 @@ impl Display for Network {
 
 #[cfg(test)]
 mod test {
+    #[cfg(not(feature = "std"))]
+    use alloc::string::ToString;
+
     use super::*;
 
     #[test]
@@ -172,6 +190,18 @@ mod test {
         // catch error case
         let err_network = Network::from_str("invalid network");
         assert!(err_network.is_err());
+
+        // case-insensitive parsing without allocating unbounded error messages
+        assert_eq!(Network::from_str("MainNet").unwrap(), Network::MainNet);
+        assert_eq!(Network::from_str("ESMERALDA").unwrap(), Network::Esmeralda);
+        assert_eq!(Network::from_str("EsMe").unwrap(), Network::Esmeralda);
+        let huge_invalid = "x".repeat(4096);
+        let err = Network::from_str(&huge_invalid).unwrap_err();
+        assert!(
+            err.to_string().len() <= 160,
+            "error message echoed unbounded input ({} bytes)",
+            err.to_string().len()
+        );
     }
 
     #[test]

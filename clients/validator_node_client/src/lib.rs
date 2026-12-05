@@ -179,6 +179,13 @@ impl ValidatorNodeClient {
         self.send_request("get_shard_key", request).await
     }
 
+    pub async fn get_committee(
+        &mut self,
+        request: GetCommitteeRequest,
+    ) -> Result<GetCommitteeResponse, ValidatorNodeClientError> {
+        self.send_request("get_committee", request).await
+    }
+
     pub async fn get_all_vns(
         &mut self,
         request: GetAllVnsRequest,
@@ -195,7 +202,7 @@ impl ValidatorNodeClient {
     }
 
     fn next_request_id(&mut self) -> i64 {
-        self.request_id += 1;
+        self.request_id = self.request_id.wrapping_add(1);
         self.request_id
     }
 
@@ -208,10 +215,11 @@ impl ValidatorNodeClient {
             source: e,
             method: method.to_string(),
         })?;
+        let request_id = self.next_request_id();
         let request_json = json!(
             {
                 "jsonrpc": "2.0",
-                "id": self.next_request_id(),
+                "id": request_id,
                 "method": method,
                 "params": params,
             }
@@ -224,7 +232,7 @@ impl ValidatorNodeClient {
             .await?
             .error_for_status()?;
         let val = resp.json().await?;
-        let resp = jsonrpc_result(val)?;
+        let resp = jsonrpc_result_for_id(val, Some(request_id))?;
         // Response might not deserialize to R....
         match serde_json::from_value(resp) {
             Ok(r) => Ok(r),
@@ -236,14 +244,59 @@ impl ValidatorNodeClient {
     }
 }
 
-fn jsonrpc_result(mut val: json::Value) -> Result<json::Value, ValidatorNodeClientError> {
-    if let Some(err) = val.get("error") {
+#[cfg(test)]
+fn jsonrpc_result(val: json::Value) -> Result<json::Value, ValidatorNodeClientError> {
+    jsonrpc_result_for_id(val, None)
+}
+
+fn jsonrpc_result_for_id(
+    mut val: json::Value,
+    expected_id: Option<i64>,
+) -> Result<json::Value, ValidatorNodeClientError> {
+    let non_null_err = val.get("error").filter(|v| !v.is_null());
+    if let Some(err) = non_null_err {
+        if val.get("result").is_some() {
+            return Err(ValidatorNodeClientError::InvalidResponse {
+                message: "JSON-RPC response contains both result and error".to_string(),
+            });
+        }
+        if let Some(req_id) = expected_id {
+            match val.get("id") {
+                Some(id) if id.is_null() || id.as_i64() == Some(req_id) => {},
+                Some(other) => {
+                    return Err(ValidatorNodeClientError::InvalidResponse {
+                        message: format!("JSON-RPC response id {other} does not match request id {req_id}"),
+                    });
+                },
+                None => {
+                    return Err(ValidatorNodeClientError::InvalidResponse {
+                        message: "Missing id field in JSON-RPC error response".to_string(),
+                    });
+                },
+            }
+        }
         let code = err.get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
         let message = err.get("message").and_then(|m| m.as_str()).unwrap_or("Unknown error");
         return Err(ValidatorNodeClientError::RequestFailedWithStatus {
             code,
             message: message.to_string(),
         });
+    }
+
+    if let Some(req_id) = expected_id {
+        match val.get("id") {
+            Some(id) if id.as_i64() == Some(req_id) => {},
+            Some(other) => {
+                return Err(ValidatorNodeClientError::InvalidResponse {
+                    message: format!("JSON-RPC response id {other} does not match request id {req_id}"),
+                });
+            },
+            None => {
+                return Err(ValidatorNodeClientError::InvalidResponse {
+                    message: "Missing id field in JSON-RPC response".to_string(),
+                });
+            },
+        }
     }
 
     let result =
@@ -394,5 +447,106 @@ mod tests {
         });
         let err = jsonrpc_result(payload).unwrap_err();
         assert!(matches!(err, ValidatorNodeClientError::InvalidResponse { .. }));
+    }
+
+    #[tokio::test]
+    async fn jsonrpc_null_error_field_succeeds_and_mismatched_id_is_rejected() {
+        let url_null_err = serve_once(
+            "200 OK",
+            "application/json",
+            r#"{"jsonrpc":"2.0","id":1,"result":{"size":42},"error":null}"#,
+        )
+        .await;
+        let mut client = ValidatorNodeClient::connect(url_null_err).unwrap();
+        let stats = client.get_mempool_stats().await.unwrap();
+        assert_eq!(stats.size, 42);
+
+        let url_wrong_id = serve_once(
+            "200 OK",
+            "application/json",
+            r#"{"jsonrpc":"2.0","id":99,"result":{"size":42}}"#,
+        )
+        .await;
+        let mut client = ValidatorNodeClient::connect(url_wrong_id).unwrap();
+        let err = client.get_mempool_stats().await.unwrap_err();
+        assert!(
+            matches!(err, ValidatorNodeClientError::InvalidResponse { .. }),
+            "expected InvalidResponse on mismatched JSON-RPC id, got: {err}"
+        );
+
+        let url_both = serve_once(
+            "200 OK",
+            "application/json",
+            r#"{"jsonrpc":"2.0","id":1,"result":{"size":42},"error":{"code":-32603,"message":"internal"}}"#,
+        )
+        .await;
+        let mut client = ValidatorNodeClient::connect(url_both).unwrap();
+        let err = client.get_mempool_stats().await.unwrap_err();
+        assert!(
+            matches!(err, ValidatorNodeClientError::InvalidResponse { .. }),
+            "expected InvalidResponse when both result and error are present, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_committee_round_trips_and_request_id_wraps_cleanly() {
+        use std::sync::Arc;
+
+        use tari_ootle_common_types::{Epoch, NodeAddressable, SubstateAddress, VotePower, committee::Committee};
+        use tari_ootle_p2p::PeerAddress;
+        use tari_template_lib_types::crypto::RistrettoPublicKeyBytes;
+
+        let expected = GetCommitteeResponse {
+            committee: Arc::new(Committee::new(vec![
+                tari_ootle_common_types::committee::CommitteeMember {
+                    address: PeerAddress::zero(),
+                    public_key: RistrettoPublicKeyBytes::from([7u8; 32]),
+                    vote_power: VotePower::of(1),
+                },
+            ])),
+        };
+        let body = Box::leak(
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0",
+                "id": i64::MIN,
+                "result": expected,
+            }))
+            .unwrap()
+            .into_boxed_str(),
+        );
+        let url = serve_once("200 OK", "application/json", body).await;
+        let mut client = ValidatorNodeClient::connect(url).unwrap();
+        client.request_id = i64::MAX;
+
+        let got = client
+            .get_committee(GetCommitteeRequest {
+                epoch: Epoch(3),
+                substate_address: SubstateAddress::zero(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(got.committee.len(), 1);
+        assert_eq!(
+            got.committee.iter().next().unwrap().public_key,
+            RistrettoPublicKeyBytes::from([7u8; 32])
+        );
+
+        let dup_json = json!({
+            "committee": {
+                "members": [
+                    {
+                        "address": PeerAddress::zero(),
+                        "public_key": RistrettoPublicKeyBytes::from([7u8; 32]),
+                        "vote_power": VotePower::of(1),
+                    },
+                    {
+                        "address": PeerAddress::zero(),
+                        "public_key": RistrettoPublicKeyBytes::from([7u8; 32]),
+                        "vote_power": VotePower::of(2),
+                    }
+                ]
+            }
+        });
+        assert!(serde_json::from_value::<GetCommitteeResponse>(dup_json).is_err());
     }
 }
