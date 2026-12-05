@@ -857,3 +857,72 @@ fn a_module_with_two_template_definitions_is_refused_before_the_compile() {
         format!("module contains more than one `{TEMPLATE_DEF_CUSTOM_SECTION}` custom section"),
     );
 }
+
+#[test]
+fn a_module_with_unsupported_abi_version_imports_storage_or_reserved_exports_is_refused_before_the_compile() {
+    use tari_template_abi::{TemplateDef, TemplateDefV2, version};
+
+    let build = |abi_version: u16, imports: &str, body: &str| {
+        let def = TemplateDef::V2(TemplateDefV2 {
+            template_name: "Buggy".to_string(),
+            abi_version,
+            functions: vec![],
+        })
+        .encode_for_wasm_embedding()
+        .unwrap();
+        let escaped: String = def.iter().map(|b| format!("\\{b:02x}")).collect();
+        wat::parse_str(format!(
+            r#"
+            (module
+              {imports}
+              {body}
+              (func (export "tari_alloc") (param i32) (result i32) (i32.const 1024))
+              (func (export "tari_free") (param i32))
+              (func (export "Buggy_main") (param i32 i32) (result i32) (i32.const 0))
+              (@custom "tari_tdef" "{escaped}")
+            )
+            "#
+        ))
+        .unwrap()
+    };
+
+    let over_mem = limits::WASM_LIMITS.max_memory_pages + 1;
+    let over_table = limits::WASM_LIMITS.max_table_elements + 1;
+
+    assert_refused_before_the_compile(
+        build(
+            version::LATEST_TEMPLATE_VERSION + 1,
+            "",
+            r#"(memory (export "memory") 1)"#,
+        ),
+        "incompatible with current engine version".to_string(),
+    );
+    assert_refused_before_the_compile(
+        build(
+            0,
+            r#"(import "env" "tari_debug" (func (param i32 i32)))"#,
+            r#"(memory (export "memory") 1)"#,
+        ),
+        "tari_debug".to_string(),
+    );
+    assert_refused_before_the_compile(
+        build(0, "", &format!(r#"(memory (export "memory") {over_mem})"#)),
+        "memory limit".to_string(),
+    );
+    assert_refused_before_the_compile(
+        build(
+            0,
+            "",
+            &format!(r#"(memory (export "memory") 1) (table 1 {over_table} funcref)"#),
+        ),
+        "table element limit".to_string(),
+    );
+    assert_refused_before_the_compile(
+        build(
+            0,
+            "",
+            r#"(memory (export "memory") 1) (global (export "__tari_global_0") i32 (i32.const 0))"#,
+        ),
+        "is reserved".to_string(),
+    );
+}

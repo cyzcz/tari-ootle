@@ -1440,3 +1440,28 @@ fn a_stored_template_loads_without_the_publish_admission_rules() {
     let loaded = WasmModule::load(&code).expect("a stored template was refused at load");
     assert_eq!(loaded.template_name(), "Buggy");
 }
+
+#[test]
+fn rejects_an_unsupported_future_abi_version_on_validate_and_load() {
+    let future_def = TemplateDef::V2(TemplateDefV2 {
+        template_name: "Buggy".to_string(),
+        abi_version: tari_template_abi::version::LATEST_TEMPLATE_VERSION + 1,
+        functions: vec![],
+    })
+    .encode_for_wasm_embedding()
+    .unwrap();
+    let code = template_module_defining(&future_def, "", ABI_EXPORTS);
+
+    let err = validation_error(&code);
+    assert!(
+        err.contains("incompatible with current engine version"),
+        "unexpected error: {err}"
+    );
+    let load_err = WasmModule::load(&code)
+        .expect_err("loader accepted an unsupported future ABI version")
+        .to_string();
+    assert!(
+        load_err.contains("incompatible with current engine version"),
+        "unexpected load error: {load_err}"
+    );
+}

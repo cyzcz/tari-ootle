@@ -59,6 +59,21 @@ impl FeeState {
                 ),
             });
         }
+        if !resource_container.resource_type().is_stealth() {
+            return Err(RuntimeError::InvalidArgument {
+                argument: "resource_container",
+                reason: format!(
+                    "Fee payments require a stealth resource container, got {}",
+                    resource_container.resource_type()
+                ),
+            });
+        }
+        if resource_container.has_locked_funds() {
+            return Err(RuntimeError::InvalidArgument {
+                argument: "resource_container",
+                reason: "Fee payment container cannot hold locked funds".to_string(),
+            });
+        }
 
         let Some(amount) = resource_container.unlocked_amount().to_u64_checked().filter(|&a| a > 0) else {
             return Err(RuntimeError::InvalidAmount {
@@ -296,5 +311,25 @@ mod tests {
         assert_eq!(*vault, vault_id);
 
         assert!(iter.next().is_none());
+    }
+
+    #[test]
+    fn it_rejects_non_stealth_or_locked_fee_payment_containers() {
+        let mut fee_state = FeeState::new();
+        let vault_id = VaultId::new(Default::default());
+
+        let non_stealth = ResourceContainer::public_fungible(TARI_TOKEN, 100u64);
+        let err = fee_state
+            .add_fee_payment_checked(non_stealth, Some(vault_id))
+            .unwrap_err();
+        assert!(matches!(err, RuntimeError::InvalidArgument { .. }));
+        assert_eq!(fee_state.total_payments(), 0);
+
+        let mut with_locked = ResourceContainer::stealth(TARI_TOKEN, 100u64.into());
+        let _locked = with_locked.lock_by_amount(10u64.into()).unwrap();
+        assert!(with_locked.has_locked_funds());
+        let err = fee_state.add_fee_payment_checked(with_locked, None).unwrap_err();
+        assert!(matches!(err, RuntimeError::InvalidArgument { .. }));
+        assert_eq!(fee_state.total_payments(), 0);
     }
 }

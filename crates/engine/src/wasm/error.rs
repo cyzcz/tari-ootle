@@ -107,10 +107,31 @@ pub enum WasmExecutionError {
 
 #[derive(Debug, thiserror::Error)]
 pub enum WasmValidationError {
+    #[error("Template name cannot be empty")]
+    EmptyTemplateName,
+    #[error("Template declares a function with an empty name")]
+    EmptyFunctionName,
     #[error("Template name {name} is too long, maximum length is {max_length}")]
     TemplateNameTooLong { name: String, max_length: usize },
     #[error("Function name {name} is too long, maximum length is {max_length}")]
     FunctionNameTooLong { name: String, max_length: usize },
+    #[error("Module export `{name}` is reserved")]
+    ReservedExportName { name: String },
+    #[error("Module imports non-function `{module}.{name}`, which templates may not do")]
+    UnsupportedImportKind { module: String, name: String },
+    #[error("Module imports unsupported host function `{module}.{name}`")]
+    UnexpectedHostImport { module: String, name: String },
+    #[error("Import `{module}.{name}` has signature `{signature}`, expected `{expected}`")]
+    InvalidImportSignature {
+        module: String,
+        name: String,
+        signature: String,
+        expected: String,
+    },
+    #[error("Declared memory of {pages} pages exceeds the allowed memory limit {max_pages}")]
+    MemoryLimitExceeded { pages: u64, max_pages: usize },
+    #[error("Declared table of {elements} elements exceeds the allowed table element limit {max_elements}")]
+    TableElementLimitExceeded { elements: u64, max_elements: u32 },
     #[error("Template declares duplicate function `{name}`")]
     DuplicateFunctionName { name: String },
     #[error("Functions `{first}` and `{second}` share function identifier {ident:#010x}")]
@@ -248,8 +269,16 @@ impl WasmValidationError {
     /// Every validation failure is a property of the published module, so the template is always at fault.
     pub fn failure_code(&self) -> ExecutionFailureCode {
         match self {
+            Self::EmptyTemplateName |
+            Self::EmptyFunctionName |
             Self::TemplateNameTooLong { .. } |
             Self::FunctionNameTooLong { .. } |
+            Self::ReservedExportName { .. } |
+            Self::UnsupportedImportKind { .. } |
+            Self::UnexpectedHostImport { .. } |
+            Self::InvalidImportSignature { .. } |
+            Self::MemoryLimitExceeded { .. } |
+            Self::TableElementLimitExceeded { .. } |
             Self::DuplicateFunctionName { .. } |
             Self::FunctionIdentCollision { .. } |
             Self::FunctionTooManyArguments { .. } |

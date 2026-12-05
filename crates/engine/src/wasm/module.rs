@@ -31,6 +31,7 @@ use tari_template_abi::{
     Type,
     WASM_PTR_SIZE,
     func_hasher::hash_function_name,
+    version,
 };
 use wasmer::{
     Engine,
@@ -46,8 +47,14 @@ use wasmer::{
         ExportSectionReader,
         ExternalKind,
         FuncType,
+        Import,
+        ImportSectionReader,
+        MemorySectionReader,
+        MemoryType,
         Parser,
         Payload,
+        Table,
+        TableSectionReader,
         TypeRef,
         TypeSectionReader,
         ValType,
@@ -91,7 +98,10 @@ impl WasmModule {
         let structure = validate_module_structure(code).map_err(WasmExecutionError::from)?;
         // Bytes that do not parse are refused by the compile, which reports the canonical error.
         if let Some(interface) = read_module_interface(code) {
+            validate_module_imports(&interface).map_err(WasmExecutionError::from)?;
+            validate_module_storage_limits(&interface).map_err(WasmExecutionError::from)?;
             let template = decode_template_def(&interface.template_defs)?;
+            validate_template_abi_version(&template)?;
             validate_functions(&template)?;
             validate_module_exports(&interface, &format!("{}_main", template.template_name()))?;
         }
@@ -166,6 +176,7 @@ impl WasmModule {
     ) -> Result<LoadedTemplate, TemplateLoaderError> {
         let template = decode_template_def(module.custom_sections(TEMPLATE_DEF_CUSTOM_SECTION))?;
         WasmProcess::validate_template_abi_version(&template)?;
+        validate_template_abi_version(&template)?;
 
         let mut store = Store::new(engine);
         let imports = imports! {
@@ -396,6 +407,9 @@ struct ModuleInterface<'a> {
     /// The contents of each `tari_tdef` custom section, in module order.
     template_defs: Vec<&'a [u8]>,
     types: Option<TypeSectionReader<'a>>,
+    imports: Option<ImportSectionReader<'a>>,
+    memories: Option<MemorySectionReader<'a>>,
+    tables: Option<TableSectionReader<'a>>,
     /// The type index of each function, imported functions first as their indexes are the lowest.
     /// The structure limits bound its length by `max_module_functions`.
     function_types: Vec<u32>,
@@ -404,6 +418,24 @@ struct ModuleInterface<'a> {
 }
 
 impl<'a> ModuleInterface<'a> {
+    fn imports(&self) -> impl Iterator<Item = Import<'a>> + '_ {
+        self.imports
+            .iter()
+            .flat_map(|reader| reader.clone().into_imports().flatten())
+    }
+
+    fn memories(&self) -> impl Iterator<Item = MemoryType> + '_ {
+        self.memories
+            .iter()
+            .flat_map(|reader| reader.clone().into_iter().flatten())
+    }
+
+    fn tables(&self) -> impl Iterator<Item = Table<'a>> + '_ {
+        self.tables
+            .iter()
+            .flat_map(|reader| reader.clone().into_iter().flatten())
+    }
+
     fn exports(&self) -> impl Iterator<Item = Export<'a>> + '_ {
         self.exports
             .iter()
@@ -424,6 +456,9 @@ fn read_module_interface(code: &[u8]) -> Option<ModuleInterface<'_>> {
     let mut interface = ModuleInterface {
         template_defs: Vec::new(),
         types: None,
+        imports: None,
+        memories: None,
+        tables: None,
         function_types: Vec::new(),
         exports: None,
     };
@@ -431,16 +466,29 @@ fn read_module_interface(code: &[u8]) -> Option<ModuleInterface<'_>> {
         match payload.ok()? {
             Payload::TypeSection(reader) => interface.types = Some(reader),
             Payload::ImportSection(reader) => {
-                for import in reader.into_imports() {
+                for import in reader.clone().into_imports() {
                     if let TypeRef::Func(ty) | TypeRef::FuncExact(ty) = import.ok()?.ty {
                         interface.function_types.push(ty);
                     }
                 }
+                interface.imports = Some(reader);
             },
             Payload::FunctionSection(reader) => {
                 for ty in reader {
                     interface.function_types.push(ty.ok()?);
                 }
+            },
+            Payload::TableSection(reader) => {
+                for table in reader.clone() {
+                    table.ok()?;
+                }
+                interface.tables = Some(reader);
+            },
+            Payload::MemorySection(reader) => {
+                for memory in reader.clone() {
+                    memory.ok()?;
+                }
+                interface.memories = Some(reader);
             },
             Payload::ExportSection(reader) => {
                 for export in reader.clone() {
@@ -474,8 +522,133 @@ fn to_function_type(ty: &FuncType) -> Option<FunctionType> {
     Some(FunctionType::new(params, results))
 }
 
+/// Prefix reserved by `ResettableState` for exported mutable globals.
+const RESERVED_GLOBAL_EXPORT_PREFIX: &str = "__tari_global_";
+
+fn validate_template_abi_version(template_def: &TemplateDef) -> Result<(), WasmExecutionError> {
+    let template_version = template_def.abi_version();
+    #[expect(clippy::absurd_extreme_comparisons)]
+    if template_version < version::MINIMUM_SUPPORTED_WASM_ABI_VERSION {
+        return Err(WasmExecutionError::TemplateVersionMismatch {
+            engine_version: version::MINIMUM_SUPPORTED_WASM_ABI_VERSION,
+            template_version,
+        });
+    }
+    if template_version > version::LATEST_TEMPLATE_VERSION {
+        return Err(WasmExecutionError::TemplateVersionMismatch {
+            engine_version: version::LATEST_TEMPLATE_VERSION,
+            template_version,
+        });
+    }
+    Ok(())
+}
+
+/// Checks a module's imports against the two host functions the engine links, so a module asking
+/// for any other import or signature is refused before Cranelift compiles it.
+fn validate_module_imports(interface: &ModuleInterface<'_>) -> Result<(), WasmValidationError> {
+    let expected_engine = FunctionType::new([wasmer::Type::I32, wasmer::Type::I32, wasmer::Type::I32], [
+        wasmer::Type::I32,
+    ]);
+    let expected_panic = FunctionType::new(
+        [
+            wasmer::Type::I32,
+            wasmer::Type::I32,
+            wasmer::Type::I32,
+            wasmer::Type::I32,
+        ],
+        [],
+    );
+
+    let mut function_index = 0u32;
+    for import in interface.imports() {
+        match import.ty {
+            TypeRef::Func(_) | TypeRef::FuncExact(_) => {
+                let expected = match (import.module, import.name) {
+                    ("env", "tari_engine") => &expected_engine,
+                    ("env", "on_panic") => &expected_panic,
+                    (module, name) => {
+                        return Err(WasmValidationError::UnexpectedHostImport {
+                            module: module.to_string(),
+                            name: name.to_string(),
+                        });
+                    },
+                };
+                match interface.signature(function_index) {
+                    Some(ref sig) if sig == expected => {},
+                    Some(sig) => {
+                        return Err(WasmValidationError::InvalidImportSignature {
+                            module: import.module.to_string(),
+                            name: import.name.to_string(),
+                            signature: sig.to_string(),
+                            expected: expected.to_string(),
+                        });
+                    },
+                    None => {
+                        return Err(WasmValidationError::InvalidImportSignature {
+                            module: import.module.to_string(),
+                            name: import.name.to_string(),
+                            signature: "a signature with a type the engine cannot represent".to_string(),
+                            expected: expected.to_string(),
+                        });
+                    },
+                }
+                function_index = function_index.saturating_add(1);
+            },
+            TypeRef::Table(_) | TypeRef::Memory(_) | TypeRef::Global(_) | TypeRef::Tag(_) => {
+                return Err(WasmValidationError::UnsupportedImportKind {
+                    module: import.module.to_string(),
+                    name: import.name.to_string(),
+                });
+            },
+        }
+    }
+    Ok(())
+}
+
+/// Enforces the memory page and table element caps on the module's declared storage types ahead of
+/// Cranelift compilation.
+fn validate_module_storage_limits(interface: &ModuleInterface<'_>) -> Result<(), WasmValidationError> {
+    let max_pages = limits::WASM_LIMITS.max_memory_pages;
+    for memory in interface.memories() {
+        if memory.initial > max_pages as u64 {
+            return Err(WasmValidationError::MemoryLimitExceeded {
+                pages: memory.initial,
+                max_pages,
+            });
+        }
+        if let Some(maximum) = memory.maximum &&
+            maximum > max_pages as u64
+        {
+            return Err(WasmValidationError::MemoryLimitExceeded {
+                pages: maximum,
+                max_pages,
+            });
+        }
+    }
+
+    let max_elements = limits::WASM_LIMITS.max_table_elements;
+    for table in interface.tables() {
+        if table.ty.initial > u64::from(max_elements) {
+            return Err(WasmValidationError::TableElementLimitExceeded {
+                elements: table.ty.initial,
+                max_elements,
+            });
+        }
+        if let Some(maximum) = table.ty.maximum &&
+            maximum > u64::from(max_elements)
+        {
+            return Err(WasmValidationError::TableElementLimitExceeded {
+                elements: maximum,
+                max_elements,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Checks a module's exports against the template ABI: the memory the engine reads and writes, the
-/// three functions it calls and their signatures, and that the module exports no other function.
+/// three functions it calls and their signatures, and that the module exports no other function or
+/// reserved symbol.
 fn validate_module_exports(interface: &ModuleInterface<'_>, main_fn: &str) -> Result<(), WasmExecutionError> {
     // `(call_info_ptr: i32, call_info_len: i32) -> i32`, matching [`MainFunction`].
     let expected_main = FunctionType::new([wasmer::Type::I32, wasmer::Type::I32], [wasmer::Type::I32]);
@@ -489,6 +662,12 @@ fn validate_module_exports(interface: &ModuleInterface<'_>, main_fn: &str) -> Re
     let mut free_function = None;
 
     for export in interface.exports() {
+        if export.name.starts_with(RESERVED_GLOBAL_EXPORT_PREFIX) {
+            return Err(WasmValidationError::ReservedExportName {
+                name: export.name.to_string(),
+            }
+            .into());
+        }
         match export.kind {
             ExternalKind::Func | ExternalKind::FuncExact => match export.name {
                 name if name == main_fn => main_function = Some(export.index),
@@ -567,6 +746,9 @@ fn validate_export_signature(
 fn validate_functions(template_def: &TemplateDef) -> Result<(), WasmExecutionError> {
     match template_def {
         TemplateDef::V2(def) => {
+            if def.template_name.is_empty() {
+                return Err(WasmValidationError::EmptyTemplateName.into());
+            }
             if def.template_name.len() > limits::ENGINE_LIMITS.max_template_name_length {
                 return Err(WasmValidationError::TemplateNameTooLong {
                     name: def.template_name.clone(),
@@ -583,6 +765,9 @@ fn validate_functions(template_def: &TemplateDef) -> Result<(), WasmExecutionErr
             }
             validate_unique_dispatch_idents(&def.functions)?;
             for func in &def.functions {
+                if func.name.is_empty() {
+                    return Err(WasmValidationError::EmptyFunctionName.into());
+                }
                 if func.name.len() > limits::WASM_LIMITS.max_function_name_length {
                     return Err(WasmValidationError::FunctionNameTooLong {
                         name: func.name.clone(),
@@ -990,6 +1175,162 @@ mod tests {
                 assert_eq!(ident, expected_ident);
             },
             other => panic!("expected FunctionIdentCollision, got {other:?}"),
+        }
+    }
+
+    fn build_template_wasm(template_def: &TemplateDef, imports: &str, body: &str) -> Vec<u8> {
+        let def_bytes = template_def.encode_for_wasm_embedding().unwrap();
+        let escaped: String = def_bytes.iter().map(|b| format!("\\{b:02x}")).collect();
+        let main_fn = format!("{}_main", template_def.template_name());
+        wat::parse_str(format!(
+            r#"
+            (module
+              {imports}
+              {body}
+              (func (export "tari_alloc") (param i32) (result i32) (i32.const 1024))
+              (func (export "tari_free") (param i32))
+              (func (export "{main_fn}") (param i32 i32) (result i32) (i32.const 0))
+              (@custom "tari_tdef" "{escaped}")
+            )
+            "#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn validate_and_load_reject_unsupported_future_abi_version() {
+        let future_def = TemplateDef::V2(tari_template_abi::TemplateDefV2 {
+            template_name: "Test".to_string(),
+            abi_version: tari_template_abi::version::LATEST_TEMPLATE_VERSION + 1,
+            functions: vec![],
+        });
+        let code = build_template_wasm(&future_def, "", r#"(memory (export "memory") 1)"#);
+
+        let validate_err = WasmModule::validate(&code).expect_err("validate accepted unsupported future abi_version");
+        assert!(
+            matches!(
+                validate_err,
+                TemplateLoaderError::WasmModuleError(WasmExecutionError::TemplateVersionMismatch { .. })
+            ),
+            "unexpected validate error: {validate_err:?}"
+        );
+
+        let load_err = WasmModule::load(&code).expect_err("load accepted unsupported future abi_version");
+        assert!(
+            matches!(
+                load_err,
+                TemplateLoaderError::WasmModuleError(WasmExecutionError::TemplateVersionMismatch { .. })
+            ),
+            "unexpected load error: {load_err:?}"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_empty_template_and_function_names() {
+        let empty_template = TemplateDef::V2(tari_template_abi::TemplateDefV2 {
+            template_name: String::new(),
+            abi_version: 0,
+            functions: vec![],
+        });
+        let code = build_template_wasm(&empty_template, "", r#"(memory (export "memory") 1)"#);
+        WasmModule::validate(&code).expect_err("validate accepted empty template_name");
+
+        let empty_func = TemplateDef::V2(tari_template_abi::TemplateDefV2 {
+            template_name: "Test".to_string(),
+            abi_version: 0,
+            functions: vec![FunctionDef {
+                name: String::new(),
+                kind: FunctionKind::Function,
+                arguments: vec![],
+                output: Type::Unit,
+            }],
+        });
+        let code = build_template_wasm(&empty_func, "", r#"(memory (export "memory") 1)"#);
+        WasmModule::validate(&code).expect_err("validate accepted empty function name");
+    }
+
+    #[test]
+    fn validate_rejects_invalid_imports_storage_bounds_and_reserved_exports_before_compile() {
+        let valid_def = TemplateDef::V2(tari_template_abi::TemplateDefV2 {
+            template_name: "Test".to_string(),
+            abi_version: 0,
+            functions: vec![],
+        });
+        let over_mem = limits::WASM_LIMITS.max_memory_pages + 1;
+        let over_table = limits::WASM_LIMITS.max_table_elements + 1;
+
+        let cases = [
+            (
+                "unknown host import",
+                build_template_wasm(
+                    &valid_def,
+                    r#"(import "env" "tari_debug" (func (param i32 i32)))"#,
+                    r#"(memory (export "memory") 1)"#,
+                ),
+            ),
+            (
+                "mistyped tari_engine import",
+                build_template_wasm(
+                    &valid_def,
+                    r#"(import "env" "tari_engine" (func (param i64) (result i32)))"#,
+                    r#"(memory (export "memory") 1)"#,
+                ),
+            ),
+            (
+                "mistyped on_panic import",
+                build_template_wasm(
+                    &valid_def,
+                    r#"(import "env" "on_panic" (func (param i32)))"#,
+                    r#"(memory (export "memory") 1)"#,
+                ),
+            ),
+            (
+                "imported memory",
+                build_template_wasm(
+                    &valid_def,
+                    r#"(import "env" "memory" (memory 1))"#,
+                    r#"(export "memory" (memory 0))"#,
+                ),
+            ),
+            (
+                "memory minimum over limit",
+                build_template_wasm(&valid_def, "", &format!(r#"(memory (export "memory") {over_mem})"#)),
+            ),
+            (
+                "memory maximum over limit",
+                build_template_wasm(&valid_def, "", &format!(r#"(memory (export "memory") 1 {over_mem})"#)),
+            ),
+            (
+                "table minimum over limit",
+                build_template_wasm(
+                    &valid_def,
+                    "",
+                    &format!(r#"(memory (export "memory") 1) (table {over_table} funcref)"#),
+                ),
+            ),
+            (
+                "table maximum over limit",
+                build_template_wasm(
+                    &valid_def,
+                    "",
+                    &format!(r#"(memory (export "memory") 1) (table 1 {over_table} funcref)"#),
+                ),
+            ),
+            (
+                "reserved global export prefix",
+                build_template_wasm(
+                    &valid_def,
+                    "",
+                    r#"(memory (export "memory") 1) (global (export "__tari_global_0") i32 (i32.const 0))"#,
+                ),
+            ),
+        ];
+
+        for (label, code) in cases {
+            assert!(
+                WasmModule::validate(&code).is_err(),
+                "expected WasmModule::validate to reject {label} before compile"
+            );
         }
     }
 }

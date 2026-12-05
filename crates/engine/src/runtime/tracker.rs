@@ -845,6 +845,12 @@ impl<TStore: StateReader> StateTracker<TStore> {
 
 impl<TStore: StateReader + Clone> StateTracker<TStore> {
     pub fn fee_checkpoint(&self) -> Result<(), RuntimeError> {
+        if self.fee_checkpoint.borrow().is_some() {
+            return Err(RuntimeError::InvariantError {
+                function: "StateTracker::fee_checkpoint",
+                details: "Fee checkpoint has already been recorded".to_string(),
+            });
+        }
         let state = self.write_with(|state| {
             // Check that the checkpoint is in a valid state. It is what commits if the main intent
             // fails, so it is held to every limit a full commit is.
@@ -1014,6 +1020,56 @@ mod tests {
         assert_eq!(
             reason,
             RejectReason::InsufficientFeesPaid("Committing requires 350 but 100 paid".to_string())
+        );
+    }
+
+    #[test]
+    fn second_fee_checkpoint_is_rejected_without_overwriting_first() {
+        use tari_engine_types::events::Event;
+        use tari_template_lib::types::Metadata;
+
+        let tracker = StateTracker::new(
+            MemoryStateStore::new(),
+            [(VirtualSubstateId::CurrentEpoch, VirtualSubstate::CurrentEpoch(0))]
+                .into_iter()
+                .collect(),
+            CallScope::new(),
+            HashSet::new(),
+            Hash32::zero(),
+            Hash32::zero(),
+            TransactionWeight::new(0),
+            DeclaredInputLoad::default(),
+            WasmMeteringRate::unmetered(),
+            ExhaustBurnRate::new(0),
+            FeeScale::default(),
+            Network::LocalNet,
+            true,
+        );
+
+        tracker.fee_checkpoint().unwrap();
+        tracker
+            .add_event(Event::std(
+                None,
+                TemplateAddress::default(),
+                "test",
+                "after",
+                Metadata::new(),
+            ))
+            .unwrap();
+
+        let err = tracker.fee_checkpoint().unwrap_err();
+        assert!(matches!(err, RuntimeError::InvariantError { .. }), "got {err:?}");
+
+        let finalized = tracker
+            .select_finalized_state(Some(RejectReason::ExecutionFailure {
+                code: tari_engine_types::commit_result::ExecutionFailureCode::TemplateError,
+                message: "boom".to_string(),
+            }))
+            .unwrap();
+        let result = tracker.finalize(finalized).unwrap();
+        assert!(
+            result.events.is_empty(),
+            "checkpoint was overwritten with post-checkpoint event"
         );
     }
 }

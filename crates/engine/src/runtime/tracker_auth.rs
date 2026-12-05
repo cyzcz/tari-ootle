@@ -1,12 +1,15 @@
 //   Copyright 2023 The Tari Project
 //   SPDX-License-Identifier: BSD-3-Clause
 
-use std::cell::Cell;
+use std::{borrow::Cow, cell::Cell, collections::HashSet};
 
 use tari_engine_types::{limits::NativeExecutionPoints, ownership::Ownership};
 use tari_template_lib::types::{
+    ComponentAddress,
     NonFungibleAddress,
+    ResourceAddress,
     SubstateOwnerRule,
+    TemplateAddress,
     access_rules::{
         AccessRule,
         RequireRule,
@@ -264,17 +267,21 @@ impl<TStore: StateReader> RuleEvaluator<'_, TStore> {
                 Ok(true)
             },
             RequireRule::MOfN(n, requirements) => {
-                // The engine rejects a threshold of zero or above `requirements.len()` wherever it stores a rule. A
-                // stealth output commits only to a hash of its spend conditions, so its rules are first
-                // seen here and an invalid threshold must fail closed.
-                if *n == 0 {
+                // The engine rejects a threshold of zero, above `requirements.len()`, or over duplicate requirements
+                // wherever it stores a rule. A stealth output commits only to a hash of its spend conditions, and
+                // genesis substates bypass write-time checks, so invalid rules must fail closed here.
+                let required = usize::from(*n);
+                if required == 0 || required > requirements.len() || has_duplicate_requirement(requirements) {
                     return Ok(false);
                 }
-                let mut satisfied = 0u16;
-                for requirement in requirements {
+                let mut satisfied = 0usize;
+                for (index, requirement) in requirements.iter().enumerate() {
+                    if requirements.len() - index < required - satisfied {
+                        return Ok(false);
+                    }
                     if self.check_requirement(requirement)? {
                         satisfied += 1;
-                        if satisfied == *n {
+                        if satisfied == required {
                             return Ok(true);
                         }
                     }
@@ -347,6 +354,38 @@ impl<TStore: StateReader> RuleEvaluator<'_, TStore> {
             },
         }
     }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum CanonicalRequirement<'a> {
+    Resource(&'a ResourceAddress),
+    NonFungibleAddress(Cow<'a, NonFungibleAddress>),
+    ScopedToComponent(ComponentAddress),
+    ScopedToTemplate(TemplateAddress),
+}
+
+impl<'a> CanonicalRequirement<'a> {
+    fn from_requirement(requirement: &'a RuleRequirement) -> Self {
+        match requirement {
+            RuleRequirement::Resource(address) => Self::Resource(address),
+            RuleRequirement::NonFungibleAddress(address) => Self::NonFungibleAddress(Cow::Borrowed(address)),
+            RuleRequirement::ScopedToComponent(address) => Self::ScopedToComponent(*address),
+            RuleRequirement::ScopedToTemplate(address) => Self::ScopedToTemplate(*address),
+            RuleRequirement::CallerComponent(address) => {
+                Self::NonFungibleAddress(Cow::Owned(NonFungibleAddress::caller_component_badge(*address)))
+            },
+            RuleRequirement::DirectCallerTemplate(address) => {
+                Self::NonFungibleAddress(Cow::Owned(NonFungibleAddress::direct_caller_template_badge(*address)))
+            },
+        }
+    }
+}
+
+fn has_duplicate_requirement(requirements: &[RuleRequirement]) -> bool {
+    let mut seen = HashSet::with_capacity(requirements.len());
+    requirements
+        .iter()
+        .any(|requirement| !seen.insert(CanonicalRequirement::from_requirement(requirement)))
 }
 
 #[cfg(test)]
@@ -458,5 +497,106 @@ mod tests {
 
         assert!(auth.check_access_rule(&matching).unwrap());
         assert!(!auth.check_access_rule(&non_matching).unwrap());
+    }
+
+    #[test]
+    fn m_of_n_fails_closed_on_duplicate_requirements_and_unreachable_thresholds() {
+        use tari_engine_types::{
+            proof::{ContainerRef, LockedResource},
+            resource_container::ResourceContainer,
+        };
+        use tari_template_lib::{
+            models::ProofId,
+            types::{Amount, crypto::RistrettoPublicKeyBytes},
+        };
+
+        let pk_a = RistrettoPublicKeyBytes::from([7u8; 32]);
+        let pk_b = RistrettoPublicKeyBytes::from([8u8; 32]);
+        let badge_a = NonFungibleAddress::from_public_key(pk_a);
+        let badge_b = NonFungibleAddress::from_public_key(pk_b);
+        let caller_comp = ComponentAddress::from_array([4u8; ObjectKey::LENGTH]);
+        let caller_tmpl = TemplateAddress::from_array([5u8; 32]);
+
+        let mut auth_scope = AuthorizationScope::new([badge_a.clone(), badge_b.clone()].into_iter().collect());
+        auth_scope.set_caller(Some(caller_comp), caller_tmpl);
+        let mut state = WorkingState::new(
+            MemoryStateStore::new(),
+            VirtualSubstates::empty(),
+            CallScope::with_auth_scope(auth_scope),
+            HashSet::new(),
+            Hash32::zero(),
+            Hash32::zero(),
+            ExhaustBurnRate::new(0),
+            FeeScale::default(),
+            Network::LocalNet,
+            false,
+        );
+
+        let meter = AuthorizationMeter::default();
+        meter.open(u64::MAX);
+        let auth = Authorization::new(&state, &meter);
+
+        // Duplicate identical requirements must not let one holder satisfy 2-of-2, nor validate a malformed rule.
+        for reqs in [
+            vec![
+                RuleRequirement::NonFungibleAddress(badge_a.clone()),
+                RuleRequirement::NonFungibleAddress(badge_a.clone()),
+            ],
+            vec![
+                RuleRequirement::NonFungibleAddress(badge_a),
+                RuleRequirement::NonFungibleAddress(badge_b),
+                RuleRequirement::NonFungibleAddress(NonFungibleAddress::from_public_key(pk_a)),
+            ],
+            vec![
+                RuleRequirement::CallerComponent(caller_comp),
+                RuleRequirement::NonFungibleAddress(NonFungibleAddress::caller_component_badge(caller_comp)),
+            ],
+            vec![
+                RuleRequirement::DirectCallerTemplate(caller_tmpl),
+                RuleRequirement::NonFungibleAddress(NonFungibleAddress::direct_caller_template_badge(caller_tmpl)),
+            ],
+        ] {
+            let rule = AccessRule::Restricted(RestrictedAccessRule::Require(RequireRule::MOfN(
+                2,
+                reqs.into_boxed_slice(),
+            )));
+            assert!(
+                !auth.check_access_rule(&rule).unwrap(),
+                "invalid duplicate m_of_n rule evaluated to true: {rule:?}"
+            );
+        }
+
+        // Threshold above requirements.len() must fail closed before examining held proofs.
+        let held_res = ResourceAddress::new(ObjectKey::from_array([9u8; ObjectKey::LENGTH]));
+        let other_res = ResourceAddress::new(ObjectKey::from_array([10u8; ObjectKey::LENGTH]));
+        let proof_id = ProofId::from(1u32);
+        state
+            .new_proof(
+                proof_id,
+                LockedResource::new(
+                    ContainerRef::Runtime,
+                    ResourceContainer::public_fungible(held_res, Amount::from(5u64)),
+                ),
+            )
+            .unwrap();
+        state
+            .current_call_scope_mut()
+            .unwrap()
+            .auth_scope_mut()
+            .add_proof(proof_id);
+
+        let unreachable_rule = AccessRule::Restricted(RestrictedAccessRule::Require(RequireRule::MOfN(
+            3,
+            Box::new([
+                RuleRequirement::Resource(other_res),
+                RuleRequirement::Resource(held_res),
+            ]),
+        )));
+        let tight_meter = AuthorizationMeter::default();
+        // Open just enough budget for the 3 rule tree nodes (AccessRule + RestrictedAccessRule + RequireRule),
+        // with zero headroom for child requirement visits or proof examinations.
+        tight_meter.open(3 * NativeExecutionPoints::PER_ACCESS_RULE_NODE);
+        let tight_auth = Authorization::new(&state, &tight_meter);
+        assert!(!tight_auth.check_access_rule(&unreachable_rule).unwrap());
     }
 }
