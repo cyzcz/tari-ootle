@@ -2,7 +2,7 @@
 //   SPDX-License-Identifier: BSD-3-Clause
 
 use ootle_network::Network;
-use tari_ootle_common_types::{Epoch, ShardGroup, shard::Shard};
+use tari_ootle_common_types::{Epoch, NumPreshards, ShardGroup, shard::Shard};
 use tari_ootle_storage::{
     SubstateProofVerifyError,
     consensus_models::{CommittedBlockProofError, EpochCheckpointValidationError},
@@ -19,12 +19,27 @@ pub enum LightClientError {
         expected: Network,
         found: u8,
     },
+    #[error("The committee proof is for {found:?} preshards, but expected {expected:?}")]
+    NumPreshardsMismatch {
+        expected: NumPreshards,
+        found: NumPreshards,
+    },
     #[error("The committee proof is for {found}, but the validator set it is checked against is for {expected}")]
     CommitteeEpochMismatch { expected: Epoch, found: Epoch },
     #[error("The committee proof does not prove a committee of the trusted validator set: {0}")]
     CommitteeNotInSet(#[from] ValidatorSetProofError),
+    #[error(
+        "The committee proof for {epoch} names shard group {shard_group}, which lies outside 1..={num_preshards:?}"
+    )]
+    InvalidCommitteeShardGroup {
+        epoch: Epoch,
+        shard_group: ShardGroup,
+        num_preshards: NumPreshards,
+    },
     #[error("The committee proof proves an empty committee for shard group {shard_group} in {epoch}")]
     EmptyCommittee { epoch: Epoch, shard_group: ShardGroup },
+    #[error("The committee for shard group {shard_group} in {epoch} overflows u64 total vote power")]
+    VotePowerOverflow { epoch: Epoch, shard_group: ShardGroup },
     #[error("The committee proof is for shard group {shard_group}, which does not contain the walked shard {shard}")]
     CommitteeOutsideWalkedShard { shard_group: ShardGroup, shard: Shard },
     #[error("The checkpoint ends {found}, but the trusted validator set is for {expected}")]

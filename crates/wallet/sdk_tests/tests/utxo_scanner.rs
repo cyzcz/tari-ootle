@@ -35,15 +35,30 @@ use tari_template_lib::types::{ResourceAddress, TemplateAddress, constants::STEA
 
 use crate::support::{Test, TestWithNetwork, random_keypair};
 
+type StreamGate = (tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>);
+
 /// A network that answers each UTXO update request with the next scripted stream.
 #[derive(Debug, Clone, Default)]
 struct ScriptedUtxoNetwork {
     streams: Arc<Mutex<VecDeque<Vec<UtxoUpdatePayload>>>>,
+    stream_calls: Arc<std::sync::atomic::AtomicUsize>,
+    first_stream_gate: Arc<Mutex<Option<StreamGate>>>,
 }
 
 impl ScriptedUtxoNetwork {
     fn push_stream(&self, payloads: Vec<UtxoUpdatePayload>) {
         self.streams.lock().unwrap().push_back(payloads);
+    }
+
+    fn num_stream_calls(&self) -> usize {
+        self.stream_calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn install_first_stream_gate(&self) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self.first_stream_gate.lock().unwrap() = Some((started_tx, release_rx));
+        (started_rx, release_tx)
     }
 }
 
@@ -102,6 +117,12 @@ impl WalletNetworkInterface for ScriptedUtxoNetwork {
         _shard_state_versions: Vec<(Shard, StateVersion)>,
         _unspent_only: bool,
     ) -> Result<UtxoUpdateStream<Self::Error>, Self::Error> {
+        self.stream_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let gate = self.first_stream_gate.lock().unwrap().take();
+        if let Some((started_tx, release_rx)) = gate {
+            let _ = started_tx.send(());
+            let _ = release_rx.await;
+        }
         let payloads = self.streams.lock().unwrap().pop_front().unwrap_or_default();
         Ok(futures::stream::iter(payloads.into_iter().map(Ok)).boxed())
     }
@@ -269,4 +290,97 @@ async fn a_shard_followed_by_another_before_its_end_marker_keeps_its_cursor() {
     assert_eq!(num_queued(&test), 3);
     assert_eq!(saved_cursor(&test, SHARD), None);
     assert_eq!(saved_cursor(&test, other_shard), Some(StateVersion::from(3)));
+}
+
+#[tokio::test]
+async fn request_scan_during_in_flight_scan_schedules_follow_up_scan() {
+    use std::time::Duration;
+
+    use tari_ootle_wallet_sdk_services::utxo_scanner::StealthUtxoScannerWorker;
+
+    let network = ScriptedUtxoNetwork::default();
+    let (started_rx, release_tx) = network.install_first_stream_gate();
+    let test = TestWithNetwork::with_network(network.clone());
+    let first = owned_utxo(&test);
+    let second = owned_utxo(&test);
+    let third = owned_utxo(&test);
+
+    network.push_stream(vec![start_of_shard(SHARD, 2, first), end_of_shard(2, second)]);
+    network.push_stream(vec![start_of_shard(SHARD, 5, third.clone()), end_of_shard(5, third)]);
+
+    let (worker_handle, scanner_handle) = StealthUtxoScannerWorker::new(test.sdk().clone(), Notify::new(100)).spawn();
+    let mut notify_rx = scanner_handle.subscribe_notifications();
+    let account_address = Test::test_account_address();
+
+    scanner_handle.request_scan(account_address, STEALTH_TARI_RESOURCE_ADDRESS);
+    started_rx.await.unwrap();
+
+    // A second request_scan arrives while the first scan is already in flight; it must queue one follow-up scan rather
+    // than being dropped.
+    scanner_handle.request_scan(account_address, STEALTH_TARI_RESOURCE_ADDRESS);
+    scanner_handle.request_scan(account_address, STEALTH_TARI_RESOURCE_ADDRESS);
+    release_tx.send(()).unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while saved_cursor(&test, SHARD) != Some(StateVersion::from(5)) {
+            notify_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("follow-up scan triggered during in-flight scan was never executed");
+
+    assert_eq!(network.num_stream_calls(), 2);
+    assert_eq!(num_queued(&test), 3);
+    drop(scanner_handle);
+    worker_handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn pending_fire_and_forget_and_awaited_scans_coalesce_into_single_follow_up() {
+    use tari_ootle_wallet_sdk_services::utxo_scanner::StealthUtxoScannerWorker;
+
+    let network = ScriptedUtxoNetwork::default();
+    let (started_rx, release_tx) = network.install_first_stream_gate();
+    let test = TestWithNetwork::with_network(network.clone());
+    let first = owned_utxo(&test);
+    let second = owned_utxo(&test);
+
+    network.push_stream(vec![start_of_shard(SHARD, 2, first.clone()), end_of_shard(2, first)]);
+    network.push_stream(vec![start_of_shard(SHARD, 5, second.clone()), end_of_shard(5, second)]);
+
+    let (worker_handle, scanner_handle) = StealthUtxoScannerWorker::new(test.sdk().clone(), Notify::new(100)).spawn();
+    let account_address = Test::test_account_address();
+
+    scanner_handle.request_scan(account_address, STEALTH_TARI_RESOURCE_ADDRESS);
+    started_rx.await.unwrap();
+
+    // Queue a fire-and-forget follow-up first, then two awaited scan() calls before the pending scan starts, then
+    // another fire-and-forget request_scan. All of them arrived before the follow-up scan began, so a single follow-up
+    // scan covers the indexer state at the time of every call.
+    scanner_handle.request_scan(account_address, STEALTH_TARI_RESOURCE_ADDRESS);
+    let scan_fut_1 = tokio::spawn({
+        let handle = scanner_handle.clone();
+        async move { handle.scan(account_address, STEALTH_TARI_RESOURCE_ADDRESS).await }
+    });
+    let scan_fut_2 = tokio::spawn({
+        let handle = scanner_handle.clone();
+        async move { handle.scan(account_address, STEALTH_TARI_RESOURCE_ADDRESS).await }
+    });
+    tokio::task::yield_now().await;
+    scanner_handle.request_scan(account_address, STEALTH_TARI_RESOURCE_ADDRESS);
+
+    release_tx.send(()).unwrap();
+    let stats_1 = scan_fut_1.await.unwrap().unwrap();
+    let stats_2 = scan_fut_2.await.unwrap().unwrap();
+    assert_eq!(stats_1.num_potential_recoveries, 2);
+    assert_eq!(stats_2.num_potential_recoveries, 2);
+    assert_eq!(
+        network.num_stream_calls(),
+        2,
+        "pending request_scan and concurrent awaited scan() calls should coalesce into one follow-up scan"
+    );
+    assert_eq!(saved_cursor(&test, SHARD), Some(StateVersion::from(5)));
+
+    drop(scanner_handle);
+    worker_handle.await.unwrap().unwrap();
 }

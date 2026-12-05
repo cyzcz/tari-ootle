@@ -2,7 +2,7 @@
 //   SPDX-License-Identifier: BSD-3-Clause
 
 use ootle_network::Network;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use tari_indexer_client::types::{EpochCheckpointEntry, ValidatorSetCommittee};
 use tari_ootle_common_types::{
     Epoch,
@@ -12,6 +12,7 @@ use tari_ootle_common_types::{
     ValidatorSetMember,
     VotePower,
     committee::quorum_threshold_of,
+    shard::Shard,
 };
 use tari_ootle_storage::consensus_models::{CommittedBlockProof, VerifiedBlockTip};
 use tari_sidechain::SigningCommittee;
@@ -20,13 +21,29 @@ use tari_template_lib_types::crypto::RistrettoPublicKeyBytes;
 
 use crate::{LightClientError, VerifiedCheckpoint, validator_set::decode_checkpoint};
 
+pub(crate) fn shard_group_within_preshards(shard_group: ShardGroup, num_preshards: NumPreshards) -> bool {
+    shard_group.start() >= Shard::first() && shard_group.end().as_u32() <= num_preshards.as_u32()
+}
+
+fn checked_total_power(members: &[ValidatorSetMember]) -> Option<VotePower> {
+    let mut total = 0u64;
+    for member in members {
+        total = total.checked_add(member.vote_power.value())?;
+    }
+    Some(VotePower::of(total))
+}
+
+fn members_are_strictly_sorted(members: &[ValidatorSetMember]) -> bool {
+    members.windows(2).all(|pair| pair[0].public_key < pair[1].public_key)
+}
+
 /// One shard group's committee in an epoch, proved to be that shard group's committee in a validator set the light
 /// client trusts.
 ///
 /// The light client builds a `VerifiedCommittee` only by verifying a committee proof against a trusted validator set
 /// hash, so a commit proof that this committee signs is one the network committed. Deserializing one trusts the store
-/// it is read from as much as the light client that wrote it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// it is read from as much as the light client that wrote it, while upholding its structural invariants.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct VerifiedCommittee {
     network: Network,
     epoch: Epoch,
@@ -35,6 +52,55 @@ pub struct VerifiedCommittee {
     validator_set_hash: ValidatorSetHash,
     /// Ascending by public key.
     members: Vec<ValidatorSetMember>,
+}
+
+#[derive(Deserialize)]
+struct UncheckedVerifiedCommittee {
+    network: Network,
+    epoch: Epoch,
+    num_preshards: NumPreshards,
+    shard_group: ShardGroup,
+    validator_set_hash: ValidatorSetHash,
+    members: Vec<ValidatorSetMember>,
+}
+
+impl<'de> Deserialize<'de> for VerifiedCommittee {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let UncheckedVerifiedCommittee {
+            network,
+            epoch,
+            num_preshards,
+            shard_group,
+            validator_set_hash,
+            members,
+        } = UncheckedVerifiedCommittee::deserialize(deserializer)?;
+
+        if !shard_group_within_preshards(shard_group, num_preshards) {
+            return Err(serde::de::Error::custom(format!(
+                "committee shard group {shard_group} lies outside 1..={}",
+                num_preshards.as_u32()
+            )));
+        }
+        if !members_are_strictly_sorted(&members) {
+            return Err(serde::de::Error::custom(
+                "committee members must be in strictly ascending public key order",
+            ));
+        }
+        let total = checked_total_power(&members)
+            .ok_or_else(|| serde::de::Error::custom("committee total vote power overflows u64"))?;
+        if total.is_zero() {
+            return Err(serde::de::Error::custom("committee has zero total vote power"));
+        }
+
+        Ok(Self {
+            network,
+            epoch,
+            num_preshards,
+            shard_group,
+            validator_set_hash,
+            members,
+        })
+    }
 }
 
 impl VerifiedCommittee {
@@ -63,8 +129,19 @@ impl VerifiedCommittee {
             });
         }
         let members = proof.verify(validator_set_hash)?.to_vec();
+        if !shard_group_within_preshards(proof.shard_group, proof.num_preshards) {
+            return Err(LightClientError::InvalidCommitteeShardGroup {
+                epoch,
+                shard_group: proof.shard_group,
+                num_preshards: proof.num_preshards,
+            });
+        }
+        let total = checked_total_power(&members).ok_or(LightClientError::VotePowerOverflow {
+            epoch,
+            shard_group: proof.shard_group,
+        })?;
         // A committee with no vote power has a quorum threshold of zero, which a certificate without signatures meets.
-        if members.iter().all(|member| member.vote_power.is_zero()) {
+        if total.is_zero() {
             return Err(LightClientError::EmptyCommittee {
                 epoch,
                 shard_group: proof.shard_group,
@@ -113,11 +190,12 @@ impl VerifiedCommittee {
     }
 
     /// The quorum threshold $n - f$, where $n$ is the committee's total vote power and $f = (n - 1) / 3$ the faulty
-    /// power it tolerates. A committee without vote power reaches no quorum: [`Self::verify`] never builds one, but
-    /// one deserialized from a store can be one.
+    /// power it tolerates. A committee without vote power or with invalid member ordering/overflow reaches no quorum.
     pub fn quorum_threshold(&self) -> VotePower {
-        let total = self.total_power();
-        if total.is_zero() {
+        let Some(total) = checked_total_power(&self.members) else {
+            return VotePower::max();
+        };
+        if total.is_zero() || !members_are_strictly_sorted(&self.members) {
             return VotePower::max();
         }
         quorum_threshold_of(total)

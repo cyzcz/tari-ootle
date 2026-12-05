@@ -38,15 +38,15 @@ pub struct UtxoScannerHandle {
 }
 
 impl UtxoScannerHandle {
-    /// Requests a scan without waiting for it. A request for a scan that is already queued or running is merged into
-    /// it.
+    /// Requests a scan without waiting for it. A request for a scan that is already pending is merged into it; a
+    /// request arriving while a scan is in flight schedules one follow-up scan after the running one finishes.
     pub fn request_scan(&self, account_address: ComponentAddress, resource_address: ResourceAddress) {
         let request = UtxoScanRequest {
             key: UtxoScanKey {
                 account_address,
                 resource_address,
             },
-            reply: None,
+            replies: Vec::new(),
         };
         if let Err(e) = self.tx.send(request) {
             warn!(target: LOG_TARGET, "❓️ NEVER HAPPEN: UTXO scan request channel disconnected: {}", e);
@@ -67,7 +67,7 @@ impl UtxoScannerHandle {
                     account_address,
                     resource_address,
                 },
-                reply: Some(reply_tx),
+                replies: vec![reply_tx],
             })
             .map_err(|_| StealthScannerApiError::ScannerShutdown)?;
         reply_rx.await.map_err(|_| StealthScannerApiError::ScannerShutdown)?
@@ -127,6 +127,17 @@ where
                 },
             }
         }
+        while !self.scanner.is_idle() {
+            poll_fn(|cx| {
+                let _ = self.scanner.poll(cx);
+                if self.scanner.is_idle() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+        }
 
         info!(target: LOG_TARGET, "🔍️ Stealth UTXO scanner worker exiting");
     }
@@ -134,8 +145,8 @@ where
 
 pub struct StealthUtxoScanner<TSpec: WalletSdkSpec> {
     in_progress_work: futures_bounded::FuturesMap<UtxoScanKey, ScanResult>,
-    /// The reply for each running scan that a caller is waiting on.
-    in_progress_replies: HashMap<UtxoScanKey, Reply<ScanResult>>,
+    /// The replies for each running scan that callers are waiting on.
+    in_progress_replies: HashMap<UtxoScanKey, Vec<Reply<ScanResult>>>,
     /// Requests that wait for a free slot, or for the running scan of the same key to finish.
     pending: VecDeque<UtxoScanRequest>,
     sdk: WalletSdk<TSpec>,
@@ -166,13 +177,16 @@ where
         self.notify_tx.subscribe()
     }
 
-    pub(self) fn enqueue_work(&mut self, request: UtxoScanRequest) {
+    pub(self) fn is_idle(&self) -> bool {
+        self.in_progress_work.is_empty() && self.pending.is_empty()
+    }
+
+    pub(self) fn enqueue_work(&mut self, mut request: UtxoScanRequest) {
         info!(target: LOG_TARGET, "🔍️ Received scan request for {}", request.key);
 
-        if request.reply.is_none() &&
-            (self.in_progress_work.contains(request.key) || self.pending.iter().any(|r| r.key == request.key))
-        {
-            info!(target: LOG_TARGET, "🔍️ Scan for {} is already queued, ignoring request", request.key);
+        if let Some(existing) = self.pending.iter_mut().find(|r| r.key == request.key) {
+            info!(target: LOG_TARGET, "🔍️ Coalescing scan request into pending scan for {}", request.key);
+            existing.replies.append(&mut request.replies);
             return;
         }
 
@@ -186,7 +200,7 @@ where
         if self.in_progress_work.contains(request.key) || self.in_progress_work.len() >= MAX_CONCURRENT_SCANS {
             return Some(request);
         }
-        let UtxoScanRequest { key, reply } = request;
+        let UtxoScanRequest { key, replies } = request;
         match self.in_progress_work.try_push(
             key,
             do_work(
@@ -197,12 +211,12 @@ where
             ),
         ) {
             Ok(()) => {
-                if let Some(reply) = reply {
-                    self.in_progress_replies.insert(key, reply);
+                if !replies.is_empty() {
+                    self.in_progress_replies.insert(key, replies);
                 }
                 None
             },
-            Err(PushError::BeyondCapacity(_)) => Some(UtxoScanRequest { key, reply }),
+            Err(PushError::BeyondCapacity(_)) => Some(UtxoScanRequest { key, replies }),
             Err(PushError::Replaced(_)) => {
                 unreachable!("BUG: Already checked for existing work but got Replaced error")
             },
@@ -222,22 +236,34 @@ where
 
     pub(self) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         while let Poll::Ready((key, result)) = self.in_progress_work.poll_unpin(cx) {
-            let result = match result {
+            let mut replies = self.in_progress_replies.remove(&key).unwrap_or_default();
+            match result {
                 Ok(Ok(stats)) => {
                     info!(target: LOG_TARGET, "🔍️ Completed scan for {}", key);
-                    Ok(stats)
+                    for reply in replies {
+                        drop(reply.send(Ok(stats.clone())));
+                    }
                 },
                 Ok(Err(e)) => {
                     warn!(target: LOG_TARGET, "❓️ Error during UTXO scan for {}: {}", key, e);
-                    Err(e)
+                    if let Some(first) = replies.pop() {
+                        let msg = e.to_string();
+                        drop(first.send(Err(e)));
+                        for reply in replies {
+                            drop(
+                                reply.send(Err(StealthScannerApiError::NetworkInterfaceError(anyhow::anyhow!(
+                                    "{msg}"
+                                )))),
+                            );
+                        }
+                    }
                 },
                 Err(_) => {
                     warn!(target: LOG_TARGET, "❓️ UTXO scan for {} timed out", key);
-                    Err(StealthScannerApiError::ScanTimedOut { timeout: SCAN_TIMEOUT })
+                    for reply in replies {
+                        drop(reply.send(Err(StealthScannerApiError::ScanTimedOut { timeout: SCAN_TIMEOUT })));
+                    }
                 },
-            };
-            if let Some(reply) = self.in_progress_replies.remove(&key) {
-                let _ignore = reply.send(result);
             }
             self.start_pending();
         }
@@ -270,7 +296,7 @@ async fn do_work<TSpec: WalletSdkSpec>(
 #[derive(Debug)]
 struct UtxoScanRequest {
     key: UtxoScanKey,
-    reply: Option<Reply<ScanResult>>,
+    replies: Vec<Reply<ScanResult>>,
 }
 
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]

@@ -742,3 +742,224 @@ fn it_verifies_a_version_absent_at_the_anchor() {
         .unwrap_err();
     assert!(matches!(err, LightClientError::InvalidSubstateProof(_)), "{err}");
 }
+
+#[test]
+fn a_down_proof_across_different_networks_is_rejected() {
+    let up_set = ValidatorSetFixture::with_signers(
+        Network::Esmeralda,
+        EPOCH.as_u64(),
+        Signers::new(0x10, 4),
+        Signers::new(0x11, 4),
+    );
+    let down_epoch = Epoch(EPOCH.as_u64() + 1);
+    let down_set = ValidatorSetFixture::new(down_epoch.as_u64());
+    let (id, _) = tombstone(1);
+    let (proof, down_commit_proof) = down_proof(&up_set, &down_set, &id);
+    let (_, up_shard_group) = down_proof_up_anchor(&proof).unwrap();
+
+    let esmeralda_trust = TrustedValidatorSet::anchor_pinned(
+        Network::Esmeralda,
+        walk_shard(),
+        EPOCH,
+        &up_set.hash(),
+        &up_set.committee(low()),
+    )
+    .unwrap();
+    let localnet_trust = TrustedValidatorSet::anchor_pinned(
+        NETWORK,
+        walk_shard(),
+        down_epoch,
+        &down_set.hash(),
+        &down_set.committee(low()),
+    )
+    .unwrap();
+    let up_committee = esmeralda_trust
+        .verify_committee(&up_set.committee(up_shard_group))
+        .unwrap();
+    let down_committee = localnet_trust
+        .verify_committee(&down_set.committee(up_shard_group))
+        .unwrap();
+
+    let res = verify_down_proof(
+        &id,
+        SubstateVersion::ZERO,
+        &proof,
+        &up_committee,
+        &down_committee,
+        &down_commit_proof,
+    );
+    assert!(
+        matches!(res, Err(LightClientError::WrongNetwork { .. })),
+        "cross-network down proof must fail with WrongNetwork, got {res:?}"
+    );
+}
+
+#[test]
+fn a_down_proof_across_different_num_preshards_is_rejected() {
+    use tari_indexer_client::types::{ValidatorSetCommittee, ValidatorSetCommitteeMember};
+    use tari_ootle_common_types::{NumPreshards, ProtocolVersion, ShardGroup, VersionedSubstateId, shard::Shard};
+    use tari_state_tree::{
+        SpreadPrefixStateTree,
+        StateTreePayload,
+        SubstateDownProof,
+        SubstateTreeChange,
+        SubstateValueProof,
+        TransitionAccumulator,
+        ValidatorSetTree,
+        memory_store::MemoryTreeStore,
+    };
+
+    let down_epoch = Epoch(EPOCH.as_u64() + 1);
+    let down_set = ValidatorSetFixture::new(down_epoch.as_u64());
+    let (id, _) = tombstone(1);
+    let (p4_proof, down_commit_proof) = down_proof(&down_set, &down_set, &id);
+    let (_, down_shard_group) = down_proof_up_anchor(&p4_proof).unwrap();
+    let localnet_trust = TrustedValidatorSet::anchor_pinned(
+        NETWORK,
+        walk_shard(),
+        down_epoch,
+        &down_set.hash(),
+        &down_set.committee(low()),
+    )
+    .unwrap();
+    let down_committee = localnet_trust
+        .verify_committee(&down_set.committee(down_shard_group))
+        .unwrap();
+
+    let p8 = NumPreshards::P8;
+    let versioned_id = VersionedSubstateId::new(id.clone(), SubstateVersion::ZERO);
+    let p8_shard = versioned_id.to_shard(p8);
+    let p8_group = ShardGroup::new(Shard::first(), Shard::from_u32(8));
+    let p8_signers = Signers::new(0x33, 4);
+    let p8_committee_raw = p8_signers.committee();
+    let p8_tree = ValidatorSetTree::build(NETWORK, EPOCH, p8, [(
+        p8_group,
+        p8_committee_raw
+            .calculate_validator_set_leaf_hash(ProtocolVersion::at(NETWORK, EPOCH), &p8_group)
+            .unwrap(),
+    )])
+    .unwrap();
+    let p8_proof = p8_tree.committee_proof(&p8_group, &p8_committee_raw).unwrap();
+    let p8_served = ValidatorSetCommittee {
+        epoch: EPOCH,
+        shard_group: p8_group,
+        validator_set_hash: p8_tree.hash(),
+        members: (&p8_committee_raw)
+            .into_iter()
+            .map(|m| ValidatorSetCommitteeMember {
+                public_key: m.public_key,
+                vote_power: m.vote_power.value(),
+            })
+            .collect(),
+        proof: p8_proof.to_bytes(),
+    };
+    let p8_trusted =
+        TrustedValidatorSet::anchor_pinned(NETWORK, walk_shard(), EPOCH, &p8_tree.hash(), &p8_served).unwrap();
+
+    let mut store = MemoryTreeStore::<StateTreePayload>::new();
+    let up_root = SpreadPrefixStateTree::new(&mut store)
+        .put_substate_changes(None, 1, vec![SubstateTreeChange::Up {
+            id: versioned_id.clone(),
+            value_hash: Hash32::from_array([5; 32]),
+        }])
+        .unwrap();
+    let up_group_tree = shard_group_root_tree(NETWORK, EPOCH, p8_shard, up_root, 1);
+    let (_, up_val, up_leaf) = SpreadPrefixStateTree::new(&mut store)
+        .get_proof(1, &versioned_id)
+        .unwrap();
+    let p4_down = substate_down_proof(&down_set, &down_set, &id, SubstateVersion::ZERO);
+    let p4_down_value_proof: SubstateValueProof = tari_bor::serde_codec::from_slice(&p4_down.value_proof).unwrap();
+    let mismatched_down_proof = SubstateDownProof {
+        up: SubstateValueProof::new(
+            up_root,
+            1,
+            TransitionAccumulator::zero(),
+            up_group_tree.get_proof(p8_shard).unwrap().1,
+            up_leaf,
+        ),
+        up_value_hash: up_val.unwrap().0,
+        up_commit_proof: block_commit_proof(NETWORK, EPOCH, p8_group, 5, up_group_tree.root(), &p8_signers),
+        down: p4_down_value_proof,
+    };
+    let mismatched_bytes = tari_bor::serde_codec::to_vec(&mismatched_down_proof).unwrap();
+
+    let res = verify_down_proof(
+        &id,
+        SubstateVersion::ZERO,
+        &mismatched_bytes,
+        p8_trusted.walk_committee(),
+        &down_committee,
+        &down_commit_proof,
+    );
+    assert!(
+        matches!(res, Err(LightClientError::NumPreshardsMismatch { .. })),
+        "down proof across committees with different num_preshards must fail with NumPreshardsMismatch, got {res:?}"
+    );
+}
+
+#[test]
+fn a_committee_with_overflowing_vote_power_or_out_of_range_shard_group_is_rejected() {
+    use tari_indexer_client::types::{ValidatorSetCommittee, ValidatorSetCommitteeMember};
+    use tari_ootle_common_types::{
+        ProtocolVersion,
+        ShardGroup,
+        VotePower,
+        committee::{Committee, CommitteeMember},
+    };
+    use tari_state_tree::ValidatorSetTree;
+    use tari_template_lib_types::crypto::RistrettoPublicKeyBytes;
+
+    let build_committee = |shard_group: ShardGroup, powers: &[(u8, u64)]| {
+        let committee = Committee::new(
+            powers
+                .iter()
+                .map(|&(b, p)| CommitteeMember {
+                    address: b,
+                    public_key: RistrettoPublicKeyBytes::from_bytes(&[b; 32]).unwrap(),
+                    vote_power: VotePower::of(p),
+                })
+                .collect(),
+        );
+        let tree = ValidatorSetTree::build(NETWORK, EPOCH, NUM_PRESHARDS, [(
+            shard_group,
+            committee
+                .calculate_validator_set_leaf_hash(ProtocolVersion::at(NETWORK, EPOCH), &shard_group)
+                .unwrap(),
+        )])
+        .unwrap();
+        let proof = tree.committee_proof(&shard_group, &committee).unwrap();
+        let served = ValidatorSetCommittee {
+            epoch: EPOCH,
+            shard_group,
+            validator_set_hash: tree.hash(),
+            members: (&committee)
+                .into_iter()
+                .map(|m| ValidatorSetCommitteeMember {
+                    public_key: m.public_key,
+                    vote_power: m.vote_power.value(),
+                })
+                .collect(),
+            proof: proof.to_bytes(),
+        };
+        (tree.hash(), served)
+    };
+
+    // Two members with u64::MAX vote power each overflow u64 when summed; saturation would let a single 50% member
+    // forge a quorum certificate.
+    let (overflow_hash, overflow_committee) = build_committee(low(), &[(1, u64::MAX), (2, u64::MAX)]);
+    let res = TrustedValidatorSet::anchor_pinned(NETWORK, walk_shard(), EPOCH, &overflow_hash, &overflow_committee);
+    assert!(
+        matches!(res, Err(LightClientError::VotePowerOverflow { .. })),
+        "committee whose vote power overflows u64 must fail with VotePowerOverflow, got {res:?}"
+    );
+
+    // Shard group starting at global shard 0 or extending past NUM_PRESHARDS (P4) must be rejected.
+    for invalid_group in [ShardGroup::new(0u32, 2u32), ShardGroup::new(1u32, 8u32)] {
+        let (bad_hash, bad_committee) = build_committee(invalid_group, &[(1, 1), (2, 1)]);
+        let res = TrustedValidatorSet::anchor_pinned(NETWORK, walk_shard(), EPOCH, &bad_hash, &bad_committee);
+        assert!(
+            matches!(res, Err(LightClientError::InvalidCommitteeShardGroup { .. })),
+            "committee with invalid shard group {invalid_group} under {NUM_PRESHARDS:?} must be rejected, got {res:?}"
+        );
+    }
+}

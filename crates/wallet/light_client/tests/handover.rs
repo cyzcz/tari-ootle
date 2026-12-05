@@ -285,3 +285,121 @@ fn the_walk_plan_reanchors_only_past_the_walk_limit() {
     });
     assert_eq!(plan_walk(&trusted, Epoch(12), 10), WalkPlan::Reanchor);
 }
+
+#[test]
+fn advance_rejects_a_handover_that_changes_num_preshards() {
+    use tari_indexer_client::types::{ValidatorSetCommittee, ValidatorSetCommitteeMember};
+    use tari_ootle_common_types::{NumPreshards, ProtocolVersion};
+    use tari_state_tree::ValidatorSetTree;
+
+    let sets = sets();
+    let trusted = anchored(&sets);
+
+    let next_epoch = Epoch(3);
+    let next_committee_raw = sets[2].low.committee();
+    let next_tree = ValidatorSetTree::build(NETWORK, next_epoch, NumPreshards::P8, [(
+        low(),
+        next_committee_raw
+            .calculate_validator_set_leaf_hash(ProtocolVersion::at(NETWORK, next_epoch), &low())
+            .unwrap(),
+    )])
+    .unwrap();
+    let next_proof = next_tree.committee_proof(&low(), &next_committee_raw).unwrap();
+    let next_served = ValidatorSetCommittee {
+        epoch: next_epoch,
+        shard_group: low(),
+        validator_set_hash: next_tree.hash(),
+        members: (&next_committee_raw)
+            .into_iter()
+            .map(|m| ValidatorSetCommitteeMember {
+                public_key: m.public_key,
+                vote_power: m.vote_power.value(),
+            })
+            .collect(),
+        proof: next_proof.to_bytes(),
+    };
+    let entry = checkpoint_entry(CheckpointSpec {
+        next_set: next_tree.hash(),
+        next_epoch_committee: Some(next_served),
+        ..CheckpointSpec::handover(&sets[1], &sets[2])
+    });
+
+    let res = trusted.advance(&entry);
+    assert!(
+        matches!(res, Err(LightClientError::NumPreshardsMismatch { .. })),
+        "handover that changes num_preshards from P4 to P8 must fail with NumPreshardsMismatch, got {res:?}"
+    );
+}
+
+#[test]
+fn deserializing_verified_committee_or_trusted_set_enforces_invariants() {
+    use tari_ootle_light_client::VerifiedCommittee;
+
+    let sets = sets();
+    let trusted = anchored(&sets);
+
+    // Valid values round-trip cleanly.
+    let roundtrip: TrustedValidatorSet = serde_json::from_str(&serde_json::to_string(&trusted).unwrap()).unwrap();
+    assert_eq!(roundtrip, trusted);
+    let committee_roundtrip: VerifiedCommittee =
+        serde_json::from_str(&serde_json::to_string(trusted.walk_committee()).unwrap()).unwrap();
+    assert_eq!(&committee_roundtrip, trusted.walk_committee());
+
+    let base_committee = serde_json::to_value(trusted.walk_committee()).unwrap();
+
+    // 1. Unsorted members must fail deserialization.
+    let mut unsorted = base_committee.clone();
+    let members = unsorted.get_mut("members").unwrap().as_array_mut().unwrap();
+    members.swap(0, 1);
+    assert!(
+        serde_json::from_value::<VerifiedCommittee>(unsorted).is_err(),
+        "unsorted VerifiedCommittee members must be rejected"
+    );
+
+    // 2. Duplicate member public keys must fail deserialization.
+    let mut duplicate = base_committee.clone();
+    let members = duplicate.get_mut("members").unwrap().as_array_mut().unwrap();
+    members[1] = members[0].clone();
+    assert!(
+        serde_json::from_value::<VerifiedCommittee>(duplicate).is_err(),
+        "duplicate VerifiedCommittee member public keys must be rejected"
+    );
+
+    // 3. Zero total vote power and overflowing total vote power must fail deserialization.
+    let mut empty_members = base_committee.clone();
+    empty_members
+        .get_mut("members")
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+        .clear();
+    assert!(
+        serde_json::from_value::<VerifiedCommittee>(empty_members).is_err(),
+        "empty VerifiedCommittee must be rejected"
+    );
+
+    let mut overflow_power = base_committee;
+    for member in overflow_power.get_mut("members").unwrap().as_array_mut().unwrap() {
+        member["vote_power"] = serde_json::json!(u64::MAX);
+    }
+    assert!(
+        serde_json::from_value::<VerifiedCommittee>(overflow_power).is_err(),
+        "overflowing VerifiedCommittee vote power must be rejected"
+    );
+
+    // 4. TrustedValidatorSet with walk_shard outside committee.shard_group or anchor_epoch > epoch must fail.
+    let base_trusted = serde_json::to_value(&trusted).unwrap();
+    let mut bad_shard = base_trusted.clone();
+    bad_shard["walk_shard"] = serde_json::json!(4u32);
+    assert!(
+        serde_json::from_value::<TrustedValidatorSet>(bad_shard).is_err(),
+        "TrustedValidatorSet with walk_shard outside committee shard_group must be rejected"
+    );
+
+    let mut bad_anchor_epoch = base_trusted;
+    bad_anchor_epoch["anchor_epoch"] = serde_json::json!(99u64);
+    assert!(
+        serde_json::from_value::<TrustedValidatorSet>(bad_anchor_epoch).is_err(),
+        "TrustedValidatorSet with anchor_epoch > committee.epoch() must be rejected"
+    );
+}

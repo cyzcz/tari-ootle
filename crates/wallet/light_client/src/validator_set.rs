@@ -2,7 +2,7 @@
 //   SPDX-License-Identifier: BSD-3-Clause
 
 use ootle_network::Network;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use tari_engine_types::limits::MAX_CBOR_NESTING_DEPTH;
 use tari_indexer_client::types::{EpochCheckpointEntry, ValidatorSetCommittee};
 use tari_ootle_common_types::{Epoch, NumPreshards, ValidatorSetHash, shard::Shard};
@@ -18,11 +18,47 @@ use crate::{LightClientError, VerifiedCommittee};
 ///
 /// Trust starts at an anchor: the first validator set the light client accepted without a signed handover, either on
 /// first use ([`Self::anchor_on_first_use`]) or from a pinned hash ([`Self::anchor_pinned`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TrustedValidatorSet {
     walk_shard: Shard,
     anchor_epoch: Epoch,
     committee: VerifiedCommittee,
+}
+
+#[derive(Deserialize)]
+struct UncheckedTrustedValidatorSet {
+    walk_shard: Shard,
+    anchor_epoch: Epoch,
+    committee: VerifiedCommittee,
+}
+
+impl<'de> Deserialize<'de> for TrustedValidatorSet {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let UncheckedTrustedValidatorSet {
+            walk_shard,
+            anchor_epoch,
+            committee,
+        } = UncheckedTrustedValidatorSet::deserialize(deserializer)?;
+
+        if !committee.shard_group().contains(&walk_shard) {
+            return Err(serde::de::Error::custom(format!(
+                "walk_shard {walk_shard} lies outside committee shard group {}",
+                committee.shard_group()
+            )));
+        }
+        if anchor_epoch > committee.epoch() {
+            return Err(serde::de::Error::custom(format!(
+                "anchor_epoch {anchor_epoch} is later than committee epoch {}",
+                committee.epoch()
+            )));
+        }
+
+        Ok(Self {
+            walk_shard,
+            anchor_epoch,
+            committee,
+        })
+    }
 }
 
 impl TrustedValidatorSet {
@@ -147,6 +183,12 @@ impl TrustedValidatorSet {
         let next_set = next_validator_set(&checkpoint)?;
         let committee = next_committee(entry, epoch)?;
         let committee = verify_walked_committee(network, self.walk_shard, next_epoch(epoch)?, &next_set, committee)?;
+        if committee.num_preshards() != self.num_preshards() {
+            return Err(LightClientError::NumPreshardsMismatch {
+                expected: self.num_preshards(),
+                found: committee.num_preshards(),
+            });
+        }
         Ok(Self {
             walk_shard: self.walk_shard,
             anchor_epoch: self.anchor_epoch,

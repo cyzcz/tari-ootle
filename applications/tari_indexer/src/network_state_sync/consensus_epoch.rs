@@ -34,12 +34,17 @@ impl ConsensusEpoch {
         Self::default()
     }
 
-    /// Tracks the shard groups of a newly drawn sync plan. Each starts from the epoch the previous
-    /// plan's groups had all reached, since consensus never moves back an epoch.
+    /// Tracks the shard groups of a newly drawn sync plan. Each starts from the highest epoch already
+    /// established for its shard range (either across all previous groups or across the previous groups
+    /// covering it), since consensus never moves back an epoch.
     pub fn track_groups<I: IntoIterator<Item = ShardGroup>>(&self, shard_groups: I) {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let floor = inner.current();
-        inner.groups = shard_groups.into_iter().map(|sg| (sg, floor)).collect();
+        let prev_groups = std::mem::take(&mut inner.groups);
+        inner.groups = shard_groups
+            .into_iter()
+            .map(|sg| (sg, inherited_epoch(&prev_groups, sg, floor)))
+            .collect();
     }
 
     /// Records that `shard_group` has committed a block in `epoch`. A group outside the current plan
@@ -76,6 +81,52 @@ impl Inner {
             min = Some(min.map_or(epoch, |m| m.min(epoch)));
         }
         min
+    }
+}
+
+fn inherited_epoch(
+    prev_groups: &BTreeMap<ShardGroup, Option<Epoch>>,
+    sg: ShardGroup,
+    floor: Option<Epoch>,
+) -> Option<Epoch> {
+    let mut covered_through: Option<u32> = None;
+    let mut min_overlapping: Option<Epoch> = None;
+    let target_start = sg.start().as_u32();
+    let target_end = sg.end().as_u32();
+
+    for (&prev_sg, &observed) in prev_groups {
+        let prev_start = prev_sg.start().as_u32();
+        let prev_end = prev_sg.end().as_u32();
+        if prev_end < target_start || prev_start > target_end {
+            continue;
+        }
+        let Some(epoch) = observed else {
+            covered_through = None;
+            break;
+        };
+        match covered_through {
+            None if prev_start <= target_start => {
+                covered_through = Some(prev_end);
+            },
+            Some(through) if prev_start <= through.saturating_add(1) => {
+                covered_through = Some(through.max(prev_end));
+            },
+            _ => {
+                covered_through = None;
+                break;
+            },
+        }
+        min_overlapping = Some(min_overlapping.map_or(epoch, |m| m.min(epoch)));
+    }
+
+    let local = covered_through
+        .filter(|&through| through >= target_end)
+        .and_then(|_| min_overlapping);
+    match (floor, local) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
     }
 }
 
@@ -145,5 +196,33 @@ mod tests {
         consensus_epoch.track_groups([sg(0, 255)]);
         consensus_epoch.observe(sg(0, 127), Epoch(6));
         assert_eq!(consensus_epoch.current(), None);
+    }
+
+    #[test]
+    fn redrawing_plan_preserves_observed_groups_when_another_group_is_unobserved() {
+        let consensus_epoch = ConsensusEpoch::new();
+        consensus_epoch.track_groups([sg(0, 127), sg(128, 255)]);
+        consensus_epoch.observe(sg(0, 127), Epoch(7));
+        assert_eq!(consensus_epoch.current(), None);
+
+        // Redrawing with the same or split groups must not wipe sg(0, 127)'s already-observed Epoch(7).
+        consensus_epoch.track_groups([sg(0, 63), sg(64, 127), sg(128, 255)]);
+        consensus_epoch.observe(sg(128, 255), Epoch(7));
+        assert_eq!(consensus_epoch.current(), Some(Epoch(7)));
+    }
+
+    #[test]
+    fn redrawing_plan_does_not_regress_groups_ahead_of_the_floor() {
+        let consensus_epoch = ConsensusEpoch::new();
+        consensus_epoch.track_groups([sg(0, 127), sg(128, 255)]);
+        consensus_epoch.observe(sg(0, 127), Epoch(8));
+        consensus_epoch.observe(sg(128, 255), Epoch(6));
+        assert_eq!(consensus_epoch.current(), Some(Epoch(6)));
+
+        // Splitting the lagging group must keep sg(0, 127) at Epoch(8) rather than regressing it to Epoch(6).
+        consensus_epoch.track_groups([sg(0, 127), sg(128, 191), sg(192, 255)]);
+        consensus_epoch.observe(sg(128, 191), Epoch(8));
+        consensus_epoch.observe(sg(192, 255), Epoch(8));
+        assert_eq!(consensus_epoch.current(), Some(Epoch(8)));
     }
 }
